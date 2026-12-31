@@ -20,7 +20,8 @@ import contextlib
 from comfy.ldm.modules.attention import optimized_attention_masked
 
 from .lookahead import LayerLookahead
-from .ops import expert_linear_sliced, get_active_decode_state, is_sliced_eligible
+from .ops import (expert_linear_sliced, fast_apply_rope_split_half, fast_decode_linear,
+                  get_active_decode_state, is_sliced_eligible)
 
 
 @dataclass
@@ -814,7 +815,7 @@ class HunyuanImage3Attention(nn.Module):
     def forward(self, hidden_states, freqs, attention_mask=None, kv_cache=None, qk_scale=None, hap=None):
         bsz, q_len, _ = hidden_states.shape
 
-        query, key, value = _split_qkv(self.qkv_proj(hidden_states), self.num_key_value_heads, self.num_key_value_groups, self.head_dim)
+        query, key, value = _split_qkv(fast_decode_linear(self.qkv_proj, hidden_states), self.num_key_value_heads, self.num_key_value_groups, self.head_dim)
         query = query.transpose(1, 2)
         key = key.transpose(1, 2)
         value = value.transpose(1, 2)
@@ -824,11 +825,11 @@ class HunyuanImage3Attention(nn.Module):
             out = sum(self._attend(query, key, value, table, attention_mask, None, qk_scale) for table in freqs) / len(freqs)
         else:
             out = self._attend(query, key, value, freqs, attention_mask, kv_cache, qk_scale, hap)
-        return self.o_proj(out.transpose(1, 2).reshape(bsz, q_len, -1))
+        return fast_decode_linear(self.o_proj, out.transpose(1, 2).reshape(bsz, q_len, -1))
 
     def _attend(self, query, key, value, freqs, attention_mask, kv_cache, qk_scale, hap=None):
         # rope goes in before the qk norm here, unlike the other models in this repo
-        query, key = comfy.quant_ops.ck.apply_rope_split_half(query, key, freqs)
+        query, key = fast_apply_rope_split_half(query, key, freqs)
         query = self.query_layernorm(query)
         key = self.key_layernorm(key)
         if qk_scale is not None:
@@ -876,7 +877,8 @@ class HunyuanImage3MLP(nn.Module):
         self.down_proj = operations.Linear(intermediate_size, hidden_size, bias=bias, dtype=dtype, device=device)
 
     def forward(self, hidden_states):
-        return self.down_proj(_swiglu(self.gate_and_up_proj(hidden_states)))
+        return fast_decode_linear(
+            self.down_proj, _swiglu(fast_decode_linear(self.gate_and_up_proj, hidden_states)))
 
 
 class HunyuanImage3MoEGate(nn.Module):
@@ -893,7 +895,7 @@ class HunyuanImage3MoEGate(nn.Module):
         # selections versus bf16, i.e. a deviation from the released model's behaviour.
         if self.wg.weight.dtype == torch.float32:
             hidden_states = hidden_states.float()
-        probabilities = self.wg(hidden_states).float().softmax(dim=-1)
+        probabilities = fast_decode_linear(self.wg, hidden_states).float().softmax(dim=-1)
         top_k_weights, top_k_index = torch.topk(probabilities, self.top_k, dim=-1)
         weight_sums = top_k_weights.sum(dim=-1, keepdim=True).clamp(min=1e-8)
         return top_k_weights / weight_sums, top_k_index

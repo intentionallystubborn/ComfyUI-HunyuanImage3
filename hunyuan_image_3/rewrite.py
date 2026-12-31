@@ -283,13 +283,37 @@ def _setup_decode_acceleration(model, patcher, device, dtype, max_len, initial_c
     kv_elem = torch.empty((), dtype=dtype).element_size()
     kv_growth_bytes = (config.num_hidden_layers * 2 * config.num_key_value_heads
                        * config.attention_head_dim * remaining_kv * kv_elem)
-    headroom = min(2 * 2**30, int(total_vram * 0.15)) + kv_growth_bytes
+    headroom = max(3 * 2**30, int(total_vram * 0.15)) + kv_growth_bytes
     budget = max(0, free_vram - headroom)
     max_experts = config.num_hidden_layers * config.num_experts
     capacity = min(max_experts, budget // pair_bytes) if pair_bytes > 0 else 0
+
+    host_pin_capacity = 0
+    if (not os.environ.get("HUNYUAN_IMAGE_3_NO_HOST_PIN_CACHE")
+            and not getattr(comfy.model_management, "DISABLE_PINNED_MEMORY", False)
+            and pair_bytes > 0):
+        unpinned_layers = 0
+        for layer in model.model.layers:
+            gu_pins = layer.mlp.experts_gate_up_proj.__dict__.get("_pins") or {}
+            dn_pins = layer.mlp.experts_down_proj.__dict__.get("_pins") or {}
+            gu_ok = any(e.get("registered") and e.get("pin") is not None for e in gu_pins.values())
+            dn_ok = any(e.get("registered") and e.get("pin") is not None for e in dn_pins.values())
+            if not (gu_ok and dn_ok):
+                unpinned_layers += 1
+        max_unpinned = unpinned_layers * config.num_experts
+        if max_unpinned > 0:
+            max_pin = getattr(comfy.model_management, "MAX_PINNED_MEMORY", 0)
+            used_pin = getattr(comfy.model_management, "TOTAL_PINNED_MEMORY", 0)
+            pin_headroom = max(0, int(max_pin - used_pin) - 2 * 2**30) if max_pin > 0 else 0
+            free_ram = comfy.model_management.get_free_memory(torch.device("cpu"))
+            ram_budget = max(0, int(free_ram * 0.50))
+            host_budget = min(pin_headroom, ram_budget)
+            host_pin_capacity = min(max_unpinned, host_budget // pair_bytes)
+
     decode_cache = ExpertDecodeCache(
         device=device, capacity=capacity,
-        use_async=comfy.model_management.device_supports_non_blocking(device))
+        use_async=comfy.model_management.device_supports_non_blocking(device),
+        host_pin_capacity=host_pin_capacity)
     return decode_cache, False, vbar, vbar_evicted
 
 
@@ -466,9 +490,10 @@ def generate_text(model, head, sequence, *, stop_tokens, transitions=None, max_n
             if decode_cache is not None:
                 hits, misses = decode_cache.hits, decode_cache.misses
                 capacity = decode_cache.capacity
+                host_pin_hits = decode_cache.host_pin_hits
                 decode_cache.close()
             else:
-                hits = misses = capacity = 0
+                hits = misses = capacity = host_pin_hits = 0
             if vbar_evicted and vbar is not None:
                 comfy.model_management.soft_empty_cache()
                 vbar.set_watermark(vbar.max_size)
@@ -477,7 +502,8 @@ def generate_text(model, head, sequence, *, stop_tokens, transitions=None, max_n
             notes = []
             if hits + misses > 0:
                 rate = 100.0 * hits / (hits + misses)
-                notes.append(f"cache {rate:.0f}% hit ({hits}/{hits + misses}, cap {capacity})")
+                extra_hit = f", host_pin_hits {host_pin_hits}" if host_pin_hits > 0 else ""
+                notes.append(f"cache {rate:.0f}% hit ({hits}/{hits + misses}, cap {capacity}{extra_hit})")
             elif prefer_resident_bank:
                 notes.append("full VRAM banks")
             if spec_drafted > 0:

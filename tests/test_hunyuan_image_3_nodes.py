@@ -765,3 +765,143 @@ def test_speculative_ngram_decode_matches_standard_greedy_and_handles_transition
                              max_new_tokens=20, do_sample=False, repetition_penalty=rep,
                              device="cpu", dtype=torch.float32)
         assert spec["tokens"] == plain["tokens"], f"mismatch at repetition_penalty={rep}"
+
+
+def test_fast_decode_linear_fallbacks_and_matches():
+    from comfy.ldm.hunyuan_image_3.ops import expert_decode_context, fast_decode_linear
+
+    torch.manual_seed(7)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16
+    lin = torch.nn.Linear(256, 128, bias=True).to(device=device, dtype=dtype)
+    lin.weight_function = []
+    lin.bias_function = []
+
+    x1 = torch.randn(1, 2, 256, device=device, dtype=dtype)
+    x_big = torch.randn(1, 16, 256, device=device, dtype=dtype)
+    ref1 = lin(x1)
+    ref_big = lin(x_big)
+
+    # Outside decode context
+    torch.testing.assert_close(fast_decode_linear(lin, x1), ref1, atol=0, rtol=0)
+    with expert_decode_context(None, prefer_resident_bank=True):
+        # Inside decode context, m=2
+        torch.testing.assert_close(fast_decode_linear(lin, x1), ref1, atol=0, rtol=0)
+        # m > 8 falls back cleanly
+        torch.testing.assert_close(fast_decode_linear(lin, x_big), ref_big, atol=0, rtol=0)
+        # Active weight_function falls back cleanly to module.forward
+        calls = {"n": 0}
+        orig_fwd = lin.forward
+
+        def counted_fwd(inp):
+            calls["n"] += 1
+            return orig_fwd(inp)
+
+        lin.forward = counted_fwd
+        lin.weight_function = [lambda w: w * 2.0]
+        torch.testing.assert_close(fast_decode_linear(lin, x1), ref1, atol=0, rtol=0)
+        assert calls["n"] == 1
+        lin.weight_function = []
+        lin.forward = orig_fwd
+
+
+def test_fast_w4a8_gemv_matches_quantized_linear():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for direct W4A8 GEMV")
+    from comfy.ldm.hunyuan_image_3.ops import _fast_w4a8_gemv, clear_w4a8_scratch
+    from comfy.quant_ops import AsymW4A8Int8Layout, QuantizedTensor
+
+    torch.manual_seed(13)
+    w_fp = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16) * 0.05
+    qdata, params = AsymW4A8Int8Layout.quantize(w_fp, group_size=16, convrot_groupsize=256)
+    qt = QuantizedTensor(qdata, "AsymW4A8Int8Layout", params)
+    bias = torch.randn(64, device="cuda", dtype=torch.bfloat16) * 0.01
+
+    try:
+        for m in (1, 4, 8):
+            x = torch.randn(m, 256, device="cuda", dtype=torch.bfloat16)
+            ref = torch.nn.functional.linear(x, qt, bias)
+            got = _fast_w4a8_gemv(
+                x, qt._qdata, qt._params.scale.view(torch.uint8), qt._params.s_channel,
+                qt._params.codebook, bias, qt._params.group_size, qt._params.convrot_groupsize,
+                torch.bfloat16)
+            assert got is not None
+            assert torch.equal(got, ref), f"mismatch at m={m}"
+    finally:
+        clear_w4a8_scratch()
+
+
+def test_expert_decode_cache_host_pin_lru_matches_exact():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for pinned host LRU test")
+    import comfy.ops
+    from comfy.ldm.hunyuan_image_3.model import _swiglu
+    from comfy.ldm.hunyuan_image_3.ops import ExpertDecodeCache, expert_linear_sliced
+    from comfy.quant_ops import AsymW4A8Int8Layout
+
+    torch.manual_seed(17)
+    num_experts, hidden, inter = 4, 256, 256
+    ops_cls = comfy.ops.mixed_precision_ops({}, torch.bfloat16)
+    moe = torch.nn.Module()
+    moe.top_k = 2
+    moe.shared_mlp = lambda h: torch.zeros_like(h)
+    moe.experts_gate_up_proj = ops_cls.MoEExperts(num_experts, hidden, 2 * inter, bias=False, device="cpu")
+    moe.experts_down_proj = ops_cls.MoEExperts(num_experts, inter, hidden, bias=False, device="cpu")
+
+    def build_bank(out_dim, in_dim):
+        qs, s_rels, s_chans = [], [], []
+        cb_ref = None
+        for _ in range(num_experts):
+            w = torch.randn(out_dim, in_dim, device="cuda", dtype=torch.bfloat16) * 0.05
+            q, p = AsymW4A8Int8Layout.quantize(w, group_size=16, convrot_groupsize=256, codebook_tensor=cb_ref)
+            if cb_ref is None:
+                cb_ref = p.codebook
+            qs.append(q.cpu())
+            s_rels.append(p.scale.cpu())
+            s_chans.append(p.s_channel.cpu())
+        conf = torch.tensor(list(b'{"format": "asym_w4a8_int8", "group_size": 16, "convrot_groupsize": 256}'),
+                            dtype=torch.uint8)
+        return {
+            "weight": torch.stack(qs, dim=0),
+            "weight_s_rel": torch.stack(s_rels, dim=0),
+            "weight_s_channel": torch.stack(s_chans, dim=0),
+            "weight_codebook": cb_ref.cpu(),
+            "comfy_quant": conf,
+        }
+
+    sd = {}
+    for k, v in build_bank(2 * inter, hidden).items():
+        sd[f"experts_gate_up_proj.{k}"] = v
+    for k, v in build_bank(hidden, inter).items():
+        sd[f"experts_down_proj.{k}"] = v
+    moe.load_state_dict(sd, strict=False)
+
+    x = torch.randn(1, 1, hidden, device="cuda", dtype=torch.bfloat16)
+    flat = x.reshape(1, hidden)
+    weights = torch.tensor([0.6, 0.4], device="cuda", dtype=torch.bfloat16)
+
+    def ref_for(eids):
+        out = torch.zeros_like(flat)
+        for pos, e in enumerate(eids):
+            gu = expert_linear_sliced(moe.experts_gate_up_proj, flat, e)
+            dn = expert_linear_sliced(moe.experts_down_proj, _swiglu(gu), e)
+            out = out + dn * weights[pos]
+        return out.view(1, 1, hidden)
+
+    # VRAM cap=1 forces eviction after every pair; host_pin_capacity=4 keeps all 4 in pinned host LRU.
+    cache = ExpertDecodeCache(device="cuda", capacity=1, use_async=True, host_pin_capacity=4)
+    try:
+        out_a1 = cache.run_moe_token(moe, x, flat, [0, 1], weights, _swiglu)
+        out_b1 = cache.run_moe_token(moe, x, flat, [2, 3], weights, _swiglu)
+        out_a2 = cache.run_moe_token(moe, x, flat, [0, 1], weights, _swiglu)
+        host_pin_hits = cache.host_pin_hits
+        pageable_misses = cache.pageable_misses
+        host_len = len(cache._host_entries)
+    finally:
+        cache.close()
+
+    assert torch.equal(out_a1, ref_for([0, 1]))
+    assert torch.equal(out_b1, ref_for([2, 3]))
+    assert torch.equal(out_a2, ref_for([0, 1]))
+    assert pageable_misses == 4 and host_pin_hits == 2 and host_len == 4
+    assert len(cache._host_entries) == 0

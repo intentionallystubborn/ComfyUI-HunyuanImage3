@@ -75,6 +75,193 @@ class QuantlessMoEOps(comfy.ops.disable_weight_init):
 
 # ------------------------------------------------------------------- per-expert fetch for decode steps
 
+# ------------------------------------------------------------------- direct W4A8 decode helpers
+
+_W4A8_DIRECT_OK = False
+_CK_W4A8_C = None
+_CK_DTYPE_TO_CODE = None
+_CK_WRAP_DLPACK = None
+_CK_ROPE_IMPL = None
+_W4A8_DIRECT_TRIED = False
+_CK_ROPE_TRIED = False
+_W4A8_SCRATCH = threading.local()
+
+
+def _init_w4a8_direct():
+    global _W4A8_DIRECT_OK, _CK_W4A8_C, _CK_DTYPE_TO_CODE, _CK_WRAP_DLPACK, _W4A8_DIRECT_TRIED
+    if _W4A8_DIRECT_TRIED:
+        return _W4A8_DIRECT_OK
+    _W4A8_DIRECT_TRIED = True
+    try:
+        import comfy_kitchen.backends.cuda as _ckc
+        if (getattr(_ckc, "_W4A8_CHUNKED", False)
+                and hasattr(_ckc, "_C")
+                and hasattr(_ckc._C, "w4a8_codebook_gemv")
+                and hasattr(_ckc, "DTYPE_TO_CODE")
+                and hasattr(_ckc, "_wrap_for_dlpack")):
+            _CK_W4A8_C = _ckc._C
+            _CK_DTYPE_TO_CODE = _ckc.DTYPE_TO_CODE
+            _CK_WRAP_DLPACK = _ckc._wrap_for_dlpack
+            _W4A8_DIRECT_OK = True
+    except (ImportError, AttributeError):
+        _W4A8_DIRECT_OK = False
+    return _W4A8_DIRECT_OK
+
+
+def _get_w4a8_scratch(device, m, k):
+    cache = getattr(_W4A8_SCRATCH, "bufs", None)
+    if cache is None:
+        cache = {}
+        _W4A8_SCRATCH.bufs = cache
+    key = (device.index, k)
+    entry = cache.get(key)
+    if entry is None or entry[0].shape[0] < m:
+        cap = max(m, 8)
+        xq = torch.empty((cap, k), dtype=torch.int8, device=device)
+        xs = torch.empty((cap, 1), dtype=torch.float32, device=device)
+        entry = (xq, xs)
+        cache[key] = entry
+    return entry[0][:m], entry[1][:m]
+
+
+def clear_w4a8_scratch():
+    """Release thread-local W4A8 scratch buffers allocated for direct decode GEMV."""
+    cache = getattr(_W4A8_SCRATCH, "bufs", None)
+    if cache is not None:
+        cache.clear()
+
+
+def _fast_w4a8_gemv(x_2d, qdata, s_rel_u8, s_channel, codebook, bias,
+                    group_size, convrot_groupsize, out_dtype):
+    """Call comfy_kitchen's compiled CUDA W4A8 GEMV directly, bypassing QuantizedTensor dispatch."""
+    if not _init_w4a8_direct():
+        return None
+    if (not qdata.is_cuda or not x_2d.is_cuda or x_2d.dim() != 2
+            or group_size < 16 or group_size % 16 != 0):
+        return None
+    m, k = x_2d.shape
+    if m < 1 or m > 8:
+        return None
+    out_code = _CK_DTYPE_TO_CODE.get(out_dtype)
+    if out_code is None:
+        return None
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    n = s_channel.shape[0]
+    device = x_2d.device
+    out = torch.empty((m, n), dtype=out_dtype, device=device)
+    xq, xs = _get_w4a8_scratch(device, m, k)
+    if bias is not None:
+        bias_arg = (bias if (bias.device == device and bias.dtype == out_dtype and bias.is_contiguous())
+                    else bias.to(device=device, dtype=out_dtype).contiguous())
+        bias_cap = _CK_WRAP_DLPACK(bias_arg)
+    else:
+        bias_cap = None
+    cb_cap = _CK_WRAP_DLPACK(codebook) if codebook is not None else None
+    stream_ptr = torch.cuda.current_stream(device).cuda_stream
+    used = _CK_W4A8_C.w4a8_codebook_gemv(
+        _CK_WRAP_DLPACK(x_2d),
+        _CK_WRAP_DLPACK(xq),
+        _CK_WRAP_DLPACK(xs),
+        _CK_WRAP_DLPACK(qdata),
+        _CK_WRAP_DLPACK(s_rel_u8),
+        cb_cap,
+        _CK_WRAP_DLPACK(s_channel),
+        bias_cap,
+        _CK_WRAP_DLPACK(out),
+        convrot_groupsize,
+        group_size,
+        out_code,
+        stream_ptr,
+    )
+    return out if used else None
+
+
+def fast_apply_rope_split_half(query, key, freqs):
+    """Apply split-half RoPE via the cached comfy_kitchen CUDA impl when available."""
+    global _CK_ROPE_IMPL, _CK_ROPE_TRIED
+    if query.is_cuda and query.dtype in (torch.float16, torch.bfloat16) and key.dtype == query.dtype:
+        if not _CK_ROPE_TRIED:
+            _CK_ROPE_TRIED = True
+            try:
+                from comfy_kitchen.registry import registry
+                _CK_ROPE_IMPL = registry.get_implementation("apply_rope_split_half")
+            except Exception:
+                _CK_ROPE_IMPL = None
+        if _CK_ROPE_IMPL is not None:
+            return _CK_ROPE_IMPL(query, key, freqs)
+    return comfy.quant_ops.ck.apply_rope_split_half(query, key, freqs)
+
+
+def _is_simple_w4a8(w):
+    if not isinstance(w, QuantizedTensor) or w._layout_cls != "AsymW4A8Int8Layout":
+        return False
+    p = w._params
+    return (p.correction is None and not p.mma_packed and not p.transposed
+            and p.scale.dtype == torch.float8_e4m3fn
+            and p.group_size >= 16 and p.group_size % 16 == 0)
+
+
+def fast_decode_linear(module, x):
+    """Bypass QuantizedTensor dispatch and vbar cast checks for resident dense decode linears."""
+    decode_cache, prefer_resident = get_active_decode_state()
+    if (decode_cache is None and not prefer_resident) or not x.is_cuda or x.dim() < 2:
+        return module(x)
+    m = x.numel() // x.shape[-1]
+    if m < 1 or m > 8:
+        return module(x)
+    if (getattr(module, "weight_function", None)
+            or getattr(module, "bias_function", None)
+            or getattr(module, "weight_lowvram_function", None) is not None
+            or getattr(module, "_full_precision_mm", False)
+            or getattr(module, "comfy_force_cast_weights", False)
+            or getattr(module, "pre_quant_scale", None) is not None):
+        return module(x)
+    if hasattr(module, "_v"):
+        w = getattr(module, "_v_weight", None)
+        if (w is None or getattr(module, "_v_signature", None) is None
+                or comfy.ops.vbar_above_watermark(module)
+                or w.device != x.device):
+            return module(x)
+        b = getattr(module, "_v_bias", None)
+    else:
+        w = module.weight
+        if w is None or w.device != x.device:
+            return module(x)
+        b = getattr(module, "bias", None)
+
+    if isinstance(w, QuantizedTensor):
+        if not _is_simple_w4a8(w):
+            return module(x)
+        p = w._params
+        if decode_cache is not None:
+            meta_key = (id(module), w._qdata.data_ptr())
+            meta = decode_cache._dense_meta.get(meta_key)
+            if meta is None:
+                cb = p.codebook
+                if cb is not None and cb.device != x.device:
+                    cb = cb.detach().to(device=x.device).contiguous()
+                meta = (p.scale.view(torch.uint8), cb)
+                decode_cache._dense_meta[meta_key] = meta
+            s_rel_u8, cb = meta
+        else:
+            s_rel_u8 = p.scale.view(torch.uint8)
+            cb = p.codebook
+            if cb is not None and cb.device != x.device:
+                return module(x)
+        x_2d = x.reshape(m, x.shape[-1])
+        out = _fast_w4a8_gemv(
+            x_2d, w._qdata, s_rel_u8, p.s_channel, cb, b,
+            p.group_size, p.convrot_groupsize, x.dtype)
+        if out is not None:
+            return out.reshape(*x.shape[:-1], out.shape[-1])
+        return module(x)
+
+    if w.dtype == x.dtype and (b is None or (b.device == x.device and b.dtype == x.dtype)):
+        return F.linear(x, w, b)
+    return module(x)
+
+
 def _matmul(module, input, weight, bias):
     """The GEMM of the core's `MoEExperts._expert_linear_impl`, on an expert view already on the device."""
     if isinstance(weight, QuantizedTensor):
@@ -373,12 +560,81 @@ class _MatrixBuf:
         return self.qdata
 
 
+def _align256(n):
+    return (n + 255) & ~255
+
+
+def _build_packed_layout(gu_src, dn_src):
+    """Compute 256-byte-aligned byte slices for a simple W4A8 `(gate_up, down)` expert pair."""
+    gu_p = gu_src._params
+    dn_p = dn_src._params
+    specs = (
+        (gu_src._qdata.shape, gu_src._qdata.dtype, _tensor_nbytes(gu_src._qdata)),
+        (gu_p.scale.shape, torch.uint8, _tensor_nbytes(gu_p.scale)),
+        (gu_p.s_channel.shape, gu_p.s_channel.dtype, _tensor_nbytes(gu_p.s_channel)),
+        (dn_src._qdata.shape, dn_src._qdata.dtype, _tensor_nbytes(dn_src._qdata)),
+        (dn_p.scale.shape, torch.uint8, _tensor_nbytes(dn_p.scale)),
+        (dn_p.s_channel.shape, dn_p.s_channel.dtype, _tensor_nbytes(dn_p.s_channel)),
+    )
+    offsets = []
+    cur = 0
+    for shape, dtype, nbytes in specs:
+        offsets.append((cur, nbytes, shape, dtype))
+        cur += _align256(nbytes)
+    meta = (
+        gu_p.group_size, gu_p.convrot_groupsize, gu_p.orig_dtype,
+        dn_p.group_size, dn_p.convrot_groupsize, dn_p.orig_dtype,
+    )
+    return cur, tuple(offsets), meta
+
+
+def _slice_packed_views(flat_buf, offsets):
+    return tuple(
+        flat_buf[off:off + nb].view(dt).view(sh)
+        for off, nb, sh, dt in offsets
+    )
+
+
+class _HostPinnedExpert:
+    """One pinned CPU flat buffer holding a packed simple W4A8 `(gate_up, down)` expert pair."""
+
+    __slots__ = ("flat_buf", "views", "layout_sig", "dma_done_event", "dma_recorded", "meta")
+
+    def __init__(self, total_bytes, offsets, meta, layout_sig):
+        self.flat_buf = torch.empty((total_bytes,), dtype=torch.uint8, device="cpu", pin_memory=True)
+        self.views = _slice_packed_views(self.flat_buf, offsets)
+        self.meta = meta
+        self.layout_sig = layout_sig
+        self.dma_done_event = torch.cuda.Event()
+        self.dma_recorded = False
+
+    def copy_from_src(self, gu_src, dn_src):
+        gu_q, gu_s, gu_c, dn_q, dn_s, dn_c = self.views
+        gu_p = gu_src._params
+        dn_p = dn_src._params
+        gu_q.copy_(gu_src._qdata, non_blocking=False)
+        gu_s.copy_(gu_p.scale.view(torch.uint8), non_blocking=False)
+        gu_c.copy_(gu_p.s_channel, non_blocking=False)
+        dn_q.copy_(dn_src._qdata, non_blocking=False)
+        dn_s.copy_(dn_p.scale.view(torch.uint8), non_blocking=False)
+        dn_c.copy_(dn_p.s_channel, non_blocking=False)
+
+
 class _ExpertSlot:
     """One GPU slot holding a `(gate_up, down)` expert pair plus copy/compute sync events."""
 
-    __slots__ = ("gate_up", "down", "ready_event", "used_event", "used_recorded", "gu_tmpl", "dn_tmpl")
+    __slots__ = (
+        "device", "packed_buf", "packed_views", "packed_sig", "packed_meta",
+        "gate_up", "down", "ready_event", "used_event", "used_recorded",
+        "gu_tmpl", "dn_tmpl", "is_packed",
+    )
 
     def __init__(self, device, use_events):
+        self.device = device
+        self.packed_buf = None
+        self.packed_views = None
+        self.packed_sig = None
+        self.packed_meta = None
         self.gate_up = _MatrixBuf(device, pin_memory=False)
         self.down = _MatrixBuf(device, pin_memory=False)
         self.ready_event = torch.cuda.Event() if use_events else None
@@ -386,8 +642,34 @@ class _ExpertSlot:
         self.used_recorded = False
         self.gu_tmpl = None
         self.dn_tmpl = None
+        self.is_packed = False
+
+    def _ensure_packed(self, total_bytes, offsets, meta, layout_sig):
+        if self.packed_buf is None or self.packed_sig != layout_sig:
+            self.packed_buf = torch.empty((total_bytes,), dtype=torch.uint8, device=self.device)
+            self.packed_views = _slice_packed_views(self.packed_buf, offsets)
+            self.packed_sig = layout_sig
+        self.packed_meta = meta
+        self.is_packed = True
+
+    def copy_from_host_packed(self, host_slot, total_bytes, offsets, non_blocking=True):
+        self._ensure_packed(total_bytes, offsets, host_slot.meta, host_slot.layout_sig)
+        self.packed_buf.copy_(host_slot.flat_buf, non_blocking=non_blocking)
+
+    def copy_from_unpacked_w4a8(self, gu_src, dn_src, total_bytes, offsets, meta, layout_sig, non_blocking=True):
+        self._ensure_packed(total_bytes, offsets, meta, layout_sig)
+        gu_q, gu_s, gu_c, dn_q, dn_s, dn_c = self.packed_views
+        gu_p = gu_src._params
+        dn_p = dn_src._params
+        gu_q.copy_(gu_src._qdata, non_blocking=non_blocking)
+        gu_s.copy_(gu_p.scale.view(torch.uint8), non_blocking=non_blocking)
+        gu_c.copy_(gu_p.s_channel, non_blocking=non_blocking)
+        dn_q.copy_(dn_src._qdata, non_blocking=non_blocking)
+        dn_s.copy_(dn_p.scale.view(torch.uint8), non_blocking=non_blocking)
+        dn_c.copy_(dn_p.s_channel, non_blocking=non_blocking)
 
     def copy_from(self, gu_src, gu_b, dn_src, dn_b, non_blocking=False):
+        self.is_packed = False
         self.gate_up.copy_from(gu_src, gu_b, non_blocking=non_blocking)
         self.down.copy_from(dn_src, dn_b, non_blocking=non_blocking)
         self.gu_tmpl = gu_src
@@ -397,17 +679,41 @@ class _ExpertSlot:
 class _PinnedStage:
     """One pinned CPU staging slot for pageable RAM -> async CUDA DMA."""
 
-    __slots__ = ("gate_up", "down", "dma_done_event", "dma_recorded")
+    __slots__ = ("gate_up", "down", "packed_buf", "packed_views", "packed_sig", "packed_meta",
+                 "dma_done_event", "dma_recorded", "is_packed")
 
     def __init__(self):
         cpu = torch.device("cpu")
         self.gate_up = _MatrixBuf(cpu, pin_memory=True)
         self.down = _MatrixBuf(cpu, pin_memory=True)
+        self.packed_buf = None
+        self.packed_views = None
+        self.packed_sig = None
+        self.packed_meta = None
+        self.is_packed = False
         self.dma_done_event = torch.cuda.Event()
         self.dma_recorded = False
 
+    def copy_from_w4a8(self, gu_src, dn_src, total_bytes, offsets, meta, layout_sig):
+        if self.packed_buf is None or self.packed_sig != layout_sig:
+            self.packed_buf = torch.empty((total_bytes,), dtype=torch.uint8, device="cpu", pin_memory=True)
+            self.packed_views = _slice_packed_views(self.packed_buf, offsets)
+            self.packed_sig = layout_sig
+        self.packed_meta = meta
+        self.is_packed = True
+        gu_q, gu_s, gu_c, dn_q, dn_s, dn_c = self.packed_views
+        gu_p = gu_src._params
+        dn_p = dn_src._params
+        gu_q.copy_(gu_src._qdata, non_blocking=False)
+        gu_s.copy_(gu_p.scale.view(torch.uint8), non_blocking=False)
+        gu_c.copy_(gu_p.s_channel, non_blocking=False)
+        dn_q.copy_(dn_src._qdata, non_blocking=False)
+        dn_s.copy_(dn_p.scale.view(torch.uint8), non_blocking=False)
+        dn_c.copy_(dn_p.s_channel, non_blocking=False)
+
     def copy_from(self, gu_src, gu_b, dn_src, dn_b):
         # Pure CPU copy into pinned contiguous staging buffers (safe in worker thread).
+        self.is_packed = False
         self.gate_up.copy_from(gu_src, gu_b, non_blocking=False)
         self.down.copy_from(dn_src, dn_b, non_blocking=False)
 
@@ -416,27 +722,42 @@ class ExpertDecodeCache:
     """Temporary per-call LRU cache of `(layer, expert)` weights in VRAM for text decode.
 
     Owned by one `generate_text` call and released in `finally`. On cache misses, copies are
-    pipelined on a dedicated CUDA stream (directly from aimdo's registered host pins when present,
-    or through two pinned CPU staging buffers driven by a 1-worker thread pool for pageable RAM)
-    and overlapped with `shared_mlp` and VRAM-resident hit experts.
+    pipelined upfront on a dedicated CUDA stream (directly from aimdo's registered host pins,
+    from a decode-scoped pinned host LRU for unpinned layers, or through pinned CPU staging
+    buffers driven by a 2-worker thread pool) and overlapped with `shared_mlp` and VRAM hits.
     """
 
-    def __init__(self, device, capacity, use_async=True):
+    def __init__(self, device, capacity, use_async=True, host_pin_capacity=0):
         self.device = torch.device(device)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
         self.is_cuda = self.device.type == "cuda"
         self.capacity = max(0, int(capacity))
+        self.host_pin_capacity = max(0, int(host_pin_capacity)) if self.is_cuda else 0
         self._entries = collections.OrderedDict()
+        self._host_entries = collections.OrderedDict()
+        self._host_inflight = 0
+        self._host_pin_failed = False
         self._staging_pool = []
         self._codebooks = {}
+        self._dense_meta = {}
+        self._packed_layouts = {}
         self.copy_stream = torch.cuda.Stream(device=self.device) if (self.is_cuda and use_async) else None
-        self._pinned_stages = [None, None]
+        self._pinned_stages = [None, None, None, None]
         self._stage_executor = None
         self.hits = 0
         self.misses = 0
         self.pinned_misses = 0
+        self.host_pin_hits = 0
         self.pageable_misses = 0
+
+    def _get_packed_layout(self, layer_id, gu_src, dn_src):
+        layout = self._packed_layouts.get(layer_id)
+        if layout is None:
+            total_bytes, offsets, meta = _build_packed_layout(gu_src, dn_src)
+            layout = (total_bytes, offsets, meta, (total_bytes, offsets))
+            self._packed_layouts[layer_id] = layout
+        return layout
 
     def _get_codebook(self, module, src_w):
         if not isinstance(src_w, QuantizedTensor):
@@ -454,7 +775,7 @@ class ExpertDecodeCache:
 
     def _get_stage_executor(self):
         if self._stage_executor is None:
-            self._stage_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            self._stage_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         return self._stage_executor
 
     def _get_pinned_stage(self, idx):
@@ -463,6 +784,37 @@ class ExpertDecodeCache:
             stage = _PinnedStage()
             self._pinned_stages[idx] = stage
         return stage
+
+    def _acquire_host_slot(self, total_bytes, offsets, meta, layout_sig, host_protected):
+        if self.host_pin_capacity <= 0 or self._host_pin_failed:
+            return None
+        if len(self._host_entries) + self._host_inflight < self.host_pin_capacity:
+            try:
+                slot = _HostPinnedExpert(total_bytes, offsets, meta, layout_sig)
+                self._host_inflight += 1
+                return slot
+            except RuntimeError:
+                self._host_pin_failed = True
+                return None
+        for key in self._host_entries:
+            if key not in host_protected:
+                victim = self._host_entries.pop(key)
+                if victim.dma_recorded:
+                    victim.dma_done_event.synchronize()
+                    victim.dma_recorded = False
+                if victim.layout_sig == layout_sig:
+                    victim.meta = meta
+                    self._host_inflight += 1
+                    return victim
+                del victim
+                try:
+                    slot = _HostPinnedExpert(total_bytes, offsets, meta, layout_sig)
+                    self._host_inflight += 1
+                    return slot
+                except RuntimeError:
+                    self._host_pin_failed = True
+                    return None
+        return None
 
     def _acquire_slot(self, protected_keys):
         use_events = self.copy_stream is not None
@@ -496,6 +848,22 @@ class ExpertDecodeCache:
             self._staging_pool.append(slot)
 
     def _run_pair(self, gate_up_mod, down_mod, flat, gu_w, gu_b, dn_w, dn_b, swiglu_fn):
+        if (gu_b is None and dn_b is None and flat.is_cuda
+                and _is_simple_w4a8(gu_w) and _is_simple_w4a8(dn_w)):
+            gu_p = gu_w._params
+            dn_p = dn_w._params
+            gu_cb = self._get_codebook(gate_up_mod, gu_w)
+            dn_cb = self._get_codebook(down_mod, dn_w)
+            gu_out = _fast_w4a8_gemv(
+                flat, gu_w._qdata, gu_p.scale.view(torch.uint8), gu_p.s_channel, gu_cb, None,
+                gu_p.group_size, gu_p.convrot_groupsize, flat.dtype)
+            if gu_out is not None:
+                act = swiglu_fn(gu_out)
+                dn_out = _fast_w4a8_gemv(
+                    act, dn_w._qdata, dn_p.scale.view(torch.uint8), dn_p.s_channel, dn_cb, None,
+                    dn_p.group_size, dn_p.convrot_groupsize, act.dtype)
+                if dn_out is not None:
+                    return dn_out
         if gu_b is not None:
             gu_b = comfy.ops.cast_to_input(gu_b, flat, copy=False)
         gu_out = _matmul(gate_up_mod, flat, gu_w, gu_b)
@@ -505,12 +873,224 @@ class ExpertDecodeCache:
         return _matmul(down_mod, act, dn_w, dn_b)
 
     def _run_slot(self, gate_up_mod, down_mod, flat, slot, gu_tmpl, dn_tmpl, swiglu_fn):
+        if slot.is_packed:
+            gu_q, gu_s, gu_c, dn_q, dn_s, dn_c = slot.packed_views
+            gu_gs, gu_cg, _, dn_gs, dn_cg, _ = slot.packed_meta
+            gu_cb = self._codebooks.get(id(gate_up_mod))
+            dn_cb = self._codebooks.get(id(down_mod))
+            gu_out = _fast_w4a8_gemv(flat, gu_q, gu_s, gu_c, gu_cb, None, gu_gs, gu_cg, flat.dtype)
+            if gu_out is not None:
+                act = swiglu_fn(gu_out)
+                dn_out = _fast_w4a8_gemv(act, dn_q, dn_s, dn_c, dn_cb, None, dn_gs, dn_cg, act.dtype)
+                if dn_out is not None:
+                    return dn_out
+            # Fallback if direct GEMV declined
+            gu_p = dataclasses.replace(
+                gu_tmpl._params, scale=gu_s.view(torch.float8_e4m3fn), s_channel=gu_c,
+                codebook=gu_cb, decode_lut=None)
+            dn_p = dataclasses.replace(
+                dn_tmpl._params, scale=dn_s.view(torch.float8_e4m3fn), s_channel=dn_c,
+                codebook=dn_cb, decode_lut=None)
+            gu_w = QuantizedTensor(gu_q, gu_tmpl._layout_cls, gu_p)
+            dn_w = QuantizedTensor(dn_q, dn_tmpl._layout_cls, dn_p)
+            return self._run_pair(gate_up_mod, down_mod, flat, gu_w, None, dn_w, None, swiglu_fn)
         gu_cb = self._get_codebook(gate_up_mod, gu_tmpl)
         dn_cb = self._get_codebook(down_mod, dn_tmpl)
         gu_w = slot.gate_up.as_weight(gu_tmpl, gu_cb)
         dn_w = slot.down.as_weight(dn_tmpl, dn_cb)
         return self._run_pair(gate_up_mod, down_mod, flat, gu_w, slot.gate_up.bias,
                               dn_w, slot.down.bias, swiglu_fn)
+
+    def _enqueue_misses(self, gate_up_mod, down_mod, layer_id, misses, protected, host_protected):
+        gu_view, gu_b_view, gu_pinned = _get_registered_pin_view(gate_up_mod)
+        dn_view, dn_b_view, dn_pinned = _get_registered_pin_view(down_mod)
+        both_pinned = gu_pinned and dn_pinned
+        use_direct_w4a8 = self.is_cuda and _init_w4a8_direct()
+
+        plans = []
+        stage_cursor = 0
+        for expert_idx in misses:
+            key = (layer_id, expert_idx)
+            gu_src, gu_b = _slice_expert(gate_up_mod, gu_view, gu_b_view, expert_idx)
+            dn_src, dn_b = _slice_expert(down_mod, dn_view, dn_b_view, expert_idx)
+            if self.is_cuda:
+                self._get_codebook(gate_up_mod, gu_src)
+                self._get_codebook(down_mod, dn_src)
+            if gu_src.device == self.device and dn_src.device == self.device:
+                plans.append((expert_idx, "direct", (gu_src, gu_b, dn_src, dn_b), None))
+                continue
+
+            simple_w4a8 = (use_direct_w4a8 and gu_b is None and dn_b is None
+                           and _is_simple_w4a8(gu_src) and _is_simple_w4a8(dn_src))
+            layout = self._get_packed_layout(layer_id, gu_src, dn_src) if simple_w4a8 else None
+
+            if self.copy_stream is not None and both_pinned:
+                self.pinned_misses += 1
+                slot = self._acquire_slot(protected)
+                protected.add(key)
+                with torch.cuda.stream(self.copy_stream):
+                    if slot.used_recorded:
+                        self.copy_stream.wait_event(slot.used_event)
+                    if simple_w4a8:
+                        total_bytes, offsets, meta, layout_sig = layout
+                        slot.copy_from_unpacked_w4a8(
+                            gu_src, dn_src, total_bytes, offsets, meta, layout_sig, non_blocking=True)
+                    else:
+                        slot.copy_from(gu_src, gu_b, dn_src, dn_b, non_blocking=True)
+                    slot.ready_event.record(self.copy_stream)
+                slot.gu_tmpl = gu_src
+                slot.dn_tmpl = dn_src
+                plans.append((expert_idx, "dma", slot, (gu_src, dn_src)))
+                continue
+
+            if self.copy_stream is not None and simple_w4a8:
+                host_slot = self._host_entries.get(key)
+                if host_slot is not None:
+                    self._host_entries.move_to_end(key)
+                    self.host_pin_hits += 1
+                    host_protected.add(key)
+                    slot = self._acquire_slot(protected)
+                    protected.add(key)
+                    total_bytes, offsets, _, _ = layout
+                    with torch.cuda.stream(self.copy_stream):
+                        if slot.used_recorded:
+                            self.copy_stream.wait_event(slot.used_event)
+                        slot.copy_from_host_packed(host_slot, total_bytes, offsets, non_blocking=True)
+                        slot.ready_event.record(self.copy_stream)
+                        host_slot.dma_done_event.record(self.copy_stream)
+                        host_slot.dma_recorded = True
+                    slot.gu_tmpl = gu_src
+                    slot.dn_tmpl = dn_src
+                    plans.append((expert_idx, "host_dma", slot, (host_slot, gu_src, dn_src)))
+                    continue
+
+                self.pageable_misses += 1
+                total_bytes, offsets, meta, layout_sig = layout
+                new_host = self._acquire_host_slot(total_bytes, offsets, meta, layout_sig, host_protected)
+                if new_host is not None:
+                    host_protected.add(key)
+                    fut = self._get_stage_executor().submit(new_host.copy_from_src, gu_src, dn_src)
+                    plans.append((expert_idx, "host_stage", new_host, (fut, layout, gu_src, dn_src)))
+                    continue
+
+            if self.copy_stream is not None:
+                if not simple_w4a8:
+                    self.pageable_misses += 1
+                if stage_cursor < len(self._pinned_stages):
+                    pstage = self._get_pinned_stage(stage_cursor)
+                    stage_cursor += 1
+                    if pstage.dma_recorded:
+                        pstage.dma_done_event.synchronize()
+                    if simple_w4a8:
+                        total_bytes, offsets, meta, layout_sig = layout
+                        fut = self._get_stage_executor().submit(
+                            pstage.copy_from_w4a8, gu_src, dn_src, total_bytes, offsets, meta, layout_sig)
+                    else:
+                        fut = self._get_stage_executor().submit(pstage.copy_from, gu_src, gu_b, dn_src, dn_b)
+                    plans.append((expert_idx, "cpu_stage", pstage, (fut, layout, gu_src, dn_src)))
+                else:
+                    # Deferred until a stage slot frees up during consumption
+                    plans.append((expert_idx, "cpu_stage_deferred", None, (gu_src, gu_b, dn_src, dn_b, layout)))
+                continue
+
+            slot = self._acquire_slot(protected)
+            protected.add(key)
+            slot.copy_from(gu_src, gu_b, dn_src, dn_b, non_blocking=False)
+            plans.append((expert_idx, "ready", slot, (gu_src, dn_src)))
+
+        return plans
+
+    def _finish_staged_plan(self, layer_id, expert_idx, kind, obj, extra, protected, host_protected):
+        key = (layer_id, expert_idx)
+        if kind == "host_stage":
+            fut, layout, gu_src, dn_src = extra
+            try:
+                fut.result()
+            finally:
+                self._host_inflight = max(0, self._host_inflight - 1)
+            host_slot = obj
+            # Keep pinned host entry in LRU for subsequent tokens
+            self._host_entries[key] = host_slot
+            self._host_entries.move_to_end(key)
+            slot = self._acquire_slot(protected)
+            protected.add(key)
+            total_bytes, offsets, _, _ = layout
+            with torch.cuda.stream(self.copy_stream):
+                if slot.used_recorded:
+                    self.copy_stream.wait_event(slot.used_event)
+                slot.copy_from_host_packed(host_slot, total_bytes, offsets, non_blocking=True)
+                slot.ready_event.record(self.copy_stream)
+                host_slot.dma_done_event.record(self.copy_stream)
+                host_slot.dma_recorded = True
+            slot.gu_tmpl = gu_src
+            slot.dn_tmpl = dn_src
+            return slot, gu_src, dn_src, host_slot
+
+        if kind == "cpu_stage":
+            fut, layout, gu_src, dn_src = extra
+            fut.result()
+            pstage = obj
+            slot = self._acquire_slot(protected)
+            protected.add(key)
+            with torch.cuda.stream(self.copy_stream):
+                if slot.used_recorded:
+                    self.copy_stream.wait_event(slot.used_event)
+                if pstage.is_packed:
+                    total_bytes, offsets, _, _ = layout
+                    slot._ensure_packed(total_bytes, offsets, pstage.packed_meta, pstage.packed_sig)
+                    slot.packed_buf.copy_(pstage.packed_buf, non_blocking=True)
+                else:
+                    gu_w = pstage.gate_up.as_weight(gu_src)
+                    dn_w = pstage.down.as_weight(dn_src)
+                    slot.copy_from(gu_w, pstage.gate_up.bias, dn_w, pstage.down.bias,
+                                   non_blocking=True)
+                slot.ready_event.record(self.copy_stream)
+                pstage.dma_done_event.record(self.copy_stream)
+                pstage.dma_recorded = True
+            slot.gu_tmpl = gu_src
+            slot.dn_tmpl = dn_src
+            return slot, gu_src, dn_src, None
+
+        # cpu_stage_deferred: reuse stage 0 synchronously via worker wait
+        gu_src, gu_b, dn_src, dn_b, layout = extra
+        pstage = self._get_pinned_stage(0)
+        if pstage.dma_recorded:
+            pstage.dma_done_event.synchronize()
+        if layout is not None:
+            total_bytes, offsets, meta, layout_sig = layout
+            pstage.copy_from_w4a8(gu_src, dn_src, total_bytes, offsets, meta, layout_sig)
+        else:
+            pstage.copy_from(gu_src, gu_b, dn_src, dn_b)
+        slot = self._acquire_slot(protected)
+        protected.add(key)
+        with torch.cuda.stream(self.copy_stream):
+            if slot.used_recorded:
+                self.copy_stream.wait_event(slot.used_event)
+            if pstage.is_packed:
+                total_bytes, offsets, _, _ = layout
+                slot._ensure_packed(total_bytes, offsets, pstage.packed_meta, pstage.packed_sig)
+                slot.packed_buf.copy_(pstage.packed_buf, non_blocking=True)
+            else:
+                gu_w = pstage.gate_up.as_weight(gu_src)
+                dn_w = pstage.down.as_weight(dn_src)
+                slot.copy_from(gu_w, pstage.gate_up.bias, dn_w, pstage.down.bias,
+                               non_blocking=True)
+            slot.ready_event.record(self.copy_stream)
+            pstage.dma_done_event.record(self.copy_stream)
+            pstage.dma_recorded = True
+        slot.gu_tmpl = gu_src
+        slot.dn_tmpl = dn_src
+        return slot, gu_src, dn_src, None
+
+    def _drain_pending_futures(self, plans, start_idx):
+        for _, kind, _, extra in plans[start_idx:]:
+            if kind == "host_stage":
+                try:
+                    extra[0].result()
+                finally:
+                    self._host_inflight = max(0, self._host_inflight - 1)
+            elif kind == "cpu_stage":
+                extra[0].result()
 
     def run_moe_token(self, moe, hidden_states, flat, expert_ids, weights, swiglu_fn):
         gate_up_mod = moe.experts_gate_up_proj
@@ -537,45 +1117,12 @@ class ExpertDecodeCache:
                 self.misses += 1
 
         protected = {(layer_id, e) for _, e, _ in hits}
-        gu_view, gu_b_view, gu_pinned = _get_registered_pin_view(gate_up_mod)
-        dn_view, dn_b_view, dn_pinned = _get_registered_pin_view(down_mod)
-        both_pinned = gu_pinned and dn_pinned
-
-        def prepare_miss(miss_idx, expert_idx):
-            gu_src, gu_b = _slice_expert(gate_up_mod, gu_view, gu_b_view, expert_idx)
-            dn_src, dn_b = _slice_expert(down_mod, dn_view, dn_b_view, expert_idx)
-            # Pre-cache shared 64-byte codebooks on GPU on main thread before any stream work.
-            if self.is_cuda:
-                self._get_codebook(gate_up_mod, gu_src)
-                self._get_codebook(down_mod, dn_src)
-            if gu_src.device == self.device and dn_src.device == self.device:
-                return ("direct", (gu_src, gu_b, dn_src, dn_b), None)
-            if self.copy_stream is not None and both_pinned:
-                self.pinned_misses += 1
-                slot = self._acquire_slot(protected)
-                protected.add((layer_id, expert_idx))
-                with torch.cuda.stream(self.copy_stream):
-                    if slot.used_recorded:
-                        self.copy_stream.wait_event(slot.used_event)
-                    slot.copy_from(gu_src, gu_b, dn_src, dn_b, non_blocking=True)
-                    slot.ready_event.record(self.copy_stream)
-                return ("dma", slot, (gu_src, dn_src))
-            if self.copy_stream is not None:
-                self.pageable_misses += 1
-                pstage = self._get_pinned_stage(miss_idx % 2)
-                if pstage.dma_recorded:
-                    pstage.dma_done_event.synchronize()
-                fut = self._get_stage_executor().submit(pstage.copy_from, gu_src, gu_b, dn_src, dn_b)
-                return ("cpu_stage", pstage, (fut, gu_src, dn_src))
-            slot = self._acquire_slot(protected)
-            protected.add((layer_id, expert_idx))
-            slot.copy_from(gu_src, gu_b, dn_src, dn_b, non_blocking=False)
-            return ("ready", slot, (gu_src, dn_src))
-
-        pending = None
+        host_protected = set()
+        plans = []
+        plan_idx = 0
         try:
             if misses:
-                pending = prepare_miss(0, misses[0])
+                plans = self._enqueue_misses(gate_up_mod, down_mod, layer_id, misses, protected, host_protected)
 
             shared_out = moe.shared_mlp(hidden_states)
             combined = torch.empty((moe.top_k, hidden_states.shape[-1]),
@@ -590,43 +1137,25 @@ class ExpertDecodeCache:
                     slot.used_recorded = True
                 protected.discard((layer_id, expert_idx))
 
-            for m_idx, expert_idx in enumerate(misses):
-                kind, obj, extra = pending
-                pending = None
-                next_pending = None
+            for plan_idx, (expert_idx, kind, obj, extra) in enumerate(plans):
+                key = (layer_id, expert_idx)
                 if kind == "direct":
-                    if m_idx + 1 < len(misses):
-                        next_pending = prepare_miss(m_idx + 1, misses[m_idx + 1])
                     gu_src, gu_b, dn_src, dn_b = obj
                     dn_out = self._run_pair(gate_up_mod, down_mod, flat, gu_src, gu_b,
                                             dn_src, dn_b, swiglu_fn)
                     for slot_pos in miss_positions[expert_idx]:
                         combined[slot_pos] = (dn_out[0] * weights[slot_pos]).to(combined.dtype)
-                    pending = next_pending
                     continue
 
-                if kind == "cpu_stage":
-                    fut, gu_src, dn_src = extra
-                    fut.result()
-                    pstage = obj
-                    slot = self._acquire_slot(protected)
-                    protected.add((layer_id, expert_idx))
-                    with torch.cuda.stream(self.copy_stream):
-                        if slot.used_recorded:
-                            self.copy_stream.wait_event(slot.used_event)
-                        gu_w = pstage.gate_up.as_weight(gu_src)
-                        dn_w = pstage.down.as_weight(dn_src)
-                        slot.copy_from(gu_w, pstage.gate_up.bias, dn_w, pstage.down.bias,
-                                       non_blocking=True)
-                        slot.ready_event.record(self.copy_stream)
-                        pstage.dma_done_event.record(self.copy_stream)
-                        pstage.dma_recorded = True
+                if kind in ("host_stage", "cpu_stage", "cpu_stage_deferred"):
+                    slot, gu_src, dn_src, _ = self._finish_staged_plan(
+                        layer_id, expert_idx, kind, obj, extra, protected, host_protected)
+                elif kind == "host_dma":
+                    slot = obj
+                    _, gu_src, dn_src = extra
                 else:
                     slot = obj
                     gu_src, dn_src = extra
-
-                if m_idx + 1 < len(misses):
-                    next_pending = prepare_miss(m_idx + 1, misses[m_idx + 1])
 
                 if slot.ready_event is not None:
                     compute_stream.wait_event(slot.ready_event)
@@ -636,14 +1165,13 @@ class ExpertDecodeCache:
                 if slot.used_event is not None:
                     slot.used_event.record(compute_stream)
                     slot.used_recorded = True
-                self._store_or_recycle((layer_id, expert_idx), slot, protected)
-                protected.discard((layer_id, expert_idx))
-                pending = next_pending
+                self._store_or_recycle(key, slot, protected)
+                protected.discard(key)
+                host_protected.discard(key)
 
             return shared_out + combined.sum(dim=0).view(1, 1, -1)
         except BaseException:
-            if pending is not None and pending[0] == "cpu_stage":
-                pending[2][0].result()
+            self._drain_pending_futures(plans, plan_idx)
             raise
 
     def run_moe_batch(self, moe, hidden_states, flat, top_k_weights, top_k_index, swiglu_fn):
@@ -680,39 +1208,7 @@ class ExpertDecodeCache:
                 self.misses += 1
 
         protected = {(layer_id, e) for e, _ in hits}
-        gu_view, gu_b_view, gu_pinned = _get_registered_pin_view(gate_up_mod)
-        dn_view, dn_b_view, dn_pinned = _get_registered_pin_view(down_mod)
-        both_pinned = gu_pinned and dn_pinned
-
-        def prepare_miss(miss_idx, expert_idx):
-            gu_src, gu_b = _slice_expert(gate_up_mod, gu_view, gu_b_view, expert_idx)
-            dn_src, dn_b = _slice_expert(down_mod, dn_view, dn_b_view, expert_idx)
-            if self.is_cuda:
-                self._get_codebook(gate_up_mod, gu_src)
-                self._get_codebook(down_mod, dn_src)
-            if gu_src.device == self.device and dn_src.device == self.device:
-                return ("direct", (gu_src, gu_b, dn_src, dn_b), None)
-            if self.copy_stream is not None and both_pinned:
-                self.pinned_misses += 1
-                slot = self._acquire_slot(protected)
-                protected.add((layer_id, expert_idx))
-                with torch.cuda.stream(self.copy_stream):
-                    if slot.used_recorded:
-                        self.copy_stream.wait_event(slot.used_event)
-                    slot.copy_from(gu_src, gu_b, dn_src, dn_b, non_blocking=True)
-                    slot.ready_event.record(self.copy_stream)
-                return ("dma", slot, (gu_src, dn_src))
-            if self.copy_stream is not None:
-                self.pageable_misses += 1
-                pstage = self._get_pinned_stage(miss_idx % 2)
-                if pstage.dma_recorded:
-                    pstage.dma_done_event.synchronize()
-                fut = self._get_stage_executor().submit(pstage.copy_from, gu_src, gu_b, dn_src, dn_b)
-                return ("cpu_stage", pstage, (fut, gu_src, dn_src))
-            slot = self._acquire_slot(protected)
-            protected.add((layer_id, expert_idx))
-            slot.copy_from(gu_src, gu_b, dn_src, dn_b, non_blocking=False)
-            return ("ready", slot, (gu_src, dn_src))
+        host_protected = set()
 
         def apply_expert(combined, expert_idx, run_fn):
             tok_l, slot_l = assignments[expert_idx]
@@ -726,10 +1222,11 @@ class ExpertDecodeCache:
                 dn_out = run_fn(flat[tok_t])
                 combined[tok_t, slot_t] = (dn_out * top_k_weights[tok_t, slot_t, None]).to(combined.dtype)
 
-        pending = None
+        plans = []
+        plan_idx = 0
         try:
             if misses:
-                pending = prepare_miss(0, misses[0])
+                plans = self._enqueue_misses(gate_up_mod, down_mod, layer_id, misses, protected, host_protected)
 
             shared_out = moe.shared_mlp(hidden_states)
             combined = torch.empty((num_tokens, moe.top_k, hidden_size),
@@ -745,43 +1242,25 @@ class ExpertDecodeCache:
                     slot.used_recorded = True
                 protected.discard((layer_id, expert_idx))
 
-            for m_idx, expert_idx in enumerate(misses):
-                kind, obj, extra = pending
-                pending = None
-                next_pending = None
+            for plan_idx, (expert_idx, kind, obj, extra) in enumerate(plans):
+                key = (layer_id, expert_idx)
                 if kind == "direct":
-                    if m_idx + 1 < len(misses):
-                        next_pending = prepare_miss(m_idx + 1, misses[m_idx + 1])
                     gu_src, gu_b, dn_src, dn_b = obj
                     apply_expert(
                         combined, expert_idx,
                         lambda x_e, gs=gu_src, gb=gu_b, ds=dn_src, db=dn_b: self._run_pair(
                             gate_up_mod, down_mod, x_e, gs, gb, ds, db, swiglu_fn))
-                    pending = next_pending
                     continue
 
-                if kind == "cpu_stage":
-                    fut, gu_src, dn_src = extra
-                    fut.result()
-                    pstage = obj
-                    slot = self._acquire_slot(protected)
-                    protected.add((layer_id, expert_idx))
-                    with torch.cuda.stream(self.copy_stream):
-                        if slot.used_recorded:
-                            self.copy_stream.wait_event(slot.used_event)
-                        gu_w = pstage.gate_up.as_weight(gu_src)
-                        dn_w = pstage.down.as_weight(dn_src)
-                        slot.copy_from(gu_w, pstage.gate_up.bias, dn_w, pstage.down.bias,
-                                       non_blocking=True)
-                        slot.ready_event.record(self.copy_stream)
-                        pstage.dma_done_event.record(self.copy_stream)
-                        pstage.dma_recorded = True
+                if kind in ("host_stage", "cpu_stage", "cpu_stage_deferred"):
+                    slot, gu_src, dn_src, _ = self._finish_staged_plan(
+                        layer_id, expert_idx, kind, obj, extra, protected, host_protected)
+                elif kind == "host_dma":
+                    slot = obj
+                    _, gu_src, dn_src = extra
                 else:
                     slot = obj
                     gu_src, dn_src = extra
-
-                if m_idx + 1 < len(misses):
-                    next_pending = prepare_miss(m_idx + 1, misses[m_idx + 1])
 
                 if slot.ready_event is not None:
                     compute_stream.wait_event(slot.ready_event)
@@ -792,14 +1271,13 @@ class ExpertDecodeCache:
                 if slot.used_event is not None:
                     slot.used_event.record(compute_stream)
                     slot.used_recorded = True
-                self._store_or_recycle((layer_id, expert_idx), slot, protected)
-                protected.discard((layer_id, expert_idx))
-                pending = next_pending
+                self._store_or_recycle(key, slot, protected)
+                protected.discard(key)
+                host_protected.discard(key)
 
             return shared_out + combined.sum(dim=1).view(bsz, seq_len, hidden_size)
         except BaseException:
-            if pending is not None and pending[0] == "cpu_stage":
-                pending[2][0].result()
+            self._drain_pending_futures(plans, plan_idx)
             raise
 
     def close(self):
@@ -810,6 +1288,10 @@ class ExpertDecodeCache:
             self._stage_executor.shutdown(wait=True)
             self._stage_executor = None
         self._entries.clear()
+        self._host_entries.clear()
         self._staging_pool.clear()
-        self._pinned_stages = [None, None]
+        self._pinned_stages = [None, None, None, None]
         self._codebooks.clear()
+        self._dense_meta.clear()
+        self._packed_layouts.clear()
+        clear_w4a8_scratch()
