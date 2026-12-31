@@ -27,6 +27,54 @@ def swish(x, inplace=False):
     return F.silu(x, inplace=inplace)
 
 
+def _resident_conv_params(conv, x):
+    """Return `(weight, bias)` when a Conv3d's weights are already resident on `x.device` at `x.dtype`."""
+    if (conv.dilation != (1, 1, 1) or conv.groups != 1
+            or getattr(conv, "weight_function", None)
+            or getattr(conv, "bias_function", None)):
+        return None
+    if hasattr(conv, "_v"):
+        import comfy.ops
+        w = getattr(conv, "_v_weight", None)
+        if (w is None or getattr(conv, "_v_signature", None) is None
+                or comfy.ops.vbar_above_watermark(conv)):
+            return None
+        b = getattr(conv, "_v_bias", None)
+    else:
+        w = getattr(conv, "weight", None)
+        b = getattr(conv, "bias", None)
+    if (w is not None and w.device == x.device and w.dtype == x.dtype
+            and (b is None or (b.device == x.device and b.dtype == x.dtype))):
+        return w, b
+    return None
+
+
+def _conv3d_or_2d(conv, x):
+    """Exact 2D center-slice fast path when T == 1 (t-1 and t+1 are zero-padded)."""
+    if x.shape[2] == 1:
+        params = _resident_conv_params(conv, x)
+        if params is not None:
+            w, b = params
+            if conv.kernel_size == (3, 3, 3) and conv.stride == (1, 1, 1) and conv.padding == (1, 1, 1):
+                return F.conv2d(x.squeeze(2), w[:, :, 1], b, stride=1, padding=1).unsqueeze(2)
+            if conv.kernel_size == (1, 1, 1) and conv.stride == (1, 1, 1) and conv.padding == (0, 0, 0):
+                return F.conv2d(x.squeeze(2), w[:, :, 0], b, stride=1, padding=0).unsqueeze(2)
+    return conv(x)
+
+
+def _conv_out_last_frame(conv, h):
+    """Exact last temporal output frame of a 3x3x3 Conv3d (pad=1, stride=1) without computing earlier frames."""
+    if (h.shape[2] >= 2 and conv.kernel_size == (3, 3, 3) and conv.stride == (1, 1, 1)
+            and conv.padding == (1, 1, 1)):
+        params = _resident_conv_params(conv, h)
+        if params is not None:
+            w, b = params
+            out = F.conv2d(h[:, :, -2], w[:, :, 0], None, stride=1, padding=1)
+            out = out + F.conv2d(h[:, :, -1], w[:, :, 1], b, stride=1, padding=1)
+            return out.unsqueeze(2)
+    return conv(h)[:, :, -1:]
+
+
 class HunyuanImage3VAEResnetBlock(nn.Module):
     def __init__(self, in_channels, out_channels, dtype=None, device=None, operations=None):
         super().__init__()
@@ -40,10 +88,10 @@ class HunyuanImage3VAEResnetBlock(nn.Module):
             self.nin_shortcut = operations.Conv3d(in_channels, self.out_channels, kernel_size=1, stride=1, padding=0, dtype=dtype, device=device)
 
     def forward(self, x):
-        h = self.conv1(swish(self.norm1(x), inplace=True))
-        h = self.conv2(swish(self.norm2(h), inplace=True))
+        h = _conv3d_or_2d(self.conv1, swish(self.norm1(x), inplace=True))
+        h = _conv3d_or_2d(self.conv2, swish(self.norm2(h), inplace=True))
         if self.in_channels != self.out_channels:
-            x = self.nin_shortcut(x)
+            x = _conv3d_or_2d(self.nin_shortcut, x)
         return x + h
 
 
@@ -60,14 +108,14 @@ class HunyuanImage3VAEAttnBlock(nn.Module):
     def attention(self, h_):
         h_ = self.norm(h_)
         b, c, f, h, w = h_.shape
-        q = self.q(h_).reshape(b, 1, f * h * w, c)
-        k = self.k(h_).reshape(b, 1, f * h * w, c)
-        v = self.v(h_).reshape(b, 1, f * h * w, c)
+        q = _conv3d_or_2d(self.q, h_).reshape(b, 1, f * h * w, c)
+        k = _conv3d_or_2d(self.k, h_).reshape(b, 1, f * h * w, c)
+        v = _conv3d_or_2d(self.v, h_).reshape(b, 1, f * h * w, c)
         out = F.scaled_dot_product_attention(q, k, v)
         return out.reshape(b, f, h, w, c).permute(0, 4, 1, 2, 3)
 
     def forward(self, x):
-        return x + self.proj_out(self.attention(x))
+        return x + _conv3d_or_2d(self.proj_out, self.attention(x))
 
 
 class HunyuanImage3VAEDownsample(nn.Module):
@@ -119,7 +167,7 @@ class HunyuanImage3VAEUpsample(nn.Module):
 
     def forward(self, x):
         out_channels = self.conv.out_channels // (2 * 2 * 2 if self.add_temporal_upsample else 4)
-        h = self._unfold(self.conv(x), out_channels)
+        h = self._unfold(_conv3d_or_2d(self.conv, x), out_channels)
         # the repeat_interleave is sized so the shortcut carries out_channels * factor too, so it
         # unfolds with the same grouping as the conv output
         shortcut = self._unfold(x.repeat_interleave(repeats=self.repeats, dim=1), out_channels)
@@ -224,9 +272,9 @@ class HunyuanImage3VAEDecoder(nn.Module):
         self.norm_out = operations.GroupNorm(32, block_in, eps=1e-6, affine=True, dtype=dtype, device=device)
         self.conv_out = operations.Conv3d(block_in, out_channels, kernel_size=3, stride=1, padding=1, dtype=dtype, device=device)
 
-    def forward(self, z):
+    def forward(self, z, last_frame_only=False):
         repeats = self.block_out_channels[0] // self.z_channels
-        h = self.conv_in(z) + z.repeat_interleave(repeats=repeats, dim=1)
+        h = _conv3d_or_2d(self.conv_in, z) + z.repeat_interleave(repeats=repeats, dim=1)
 
         h = self.mid.block_1(h)
         h = self.mid.attn_1(h)
@@ -238,7 +286,10 @@ class HunyuanImage3VAEDecoder(nn.Module):
             if hasattr(self.up[i_level], "upsample"):
                 h = self.up[i_level].upsample(h)
 
-        return self.conv_out(swish(self.norm_out(h), inplace=True))
+        h = swish(self.norm_out(h), inplace=True)
+        if last_frame_only:
+            return _conv_out_last_frame(self.conv_out, h)
+        return self.conv_out(h)
 
 
 class HunyuanImage3VAE(nn.Module):
@@ -280,7 +331,4 @@ class HunyuanImage3VAE(nn.Module):
 
     def decode(self, z):
         """(b, 32, 1, h, w) -> (b, 3, 1, H, W), the temporal frame the reference keeps for T=1."""
-        decoded = self.decoder(z)
-        if z.shape[2] == 1:
-            decoded = decoded[:, :, -1:]
-        return decoded
+        return self.decoder(z, last_frame_only=(z.shape[2] == 1))

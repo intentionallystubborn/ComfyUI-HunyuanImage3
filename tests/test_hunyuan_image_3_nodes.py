@@ -1036,3 +1036,25 @@ def test_lookahead_wait_and_prefetch_order():
     assert issued == [(0, 0), (1, 1)]
     la.prefetch_next(1)
     assert issued == [(0, 0), (1, 1), (2, 2)]
+
+
+def test_vae_conv2d_and_last_frame_fast_paths_match_conv3d():
+    import comfy.ops
+    from comfy.ldm.hunyuan_image_3.vae import _conv3d_or_2d, _conv_out_last_frame
+
+    torch.manual_seed(31)
+    conv3 = comfy.ops.disable_weight_init.Conv3d(16, 12, kernel_size=3, stride=1, padding=1)
+    conv1 = comfy.ops.disable_weight_init.Conv3d(16, 12, kernel_size=1, stride=1, padding=0)
+    with torch.no_grad():
+        for m in (conv3, conv1):
+            for p in m.parameters():
+                p.copy_(torch.randn(p.shape) * 0.05)
+
+    x1 = torch.randn(1, 16, 1, 8, 8)
+    x4 = torch.randn(1, 16, 4, 8, 8)
+    with torch.no_grad():
+        torch.testing.assert_close(_conv3d_or_2d(conv3, x1), conv3(x1), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(_conv3d_or_2d(conv1, x1), conv1(x1), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(_conv3d_or_2d(conv3, x4), conv3(x4), atol=0, rtol=0)
+        torch.testing.assert_close(_conv_out_last_frame(conv3, x4), conv3(x4)[:, :, -1:], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(_conv_out_last_frame(conv3, x1), conv3(x1)[:, :, -1:], atol=0, rtol=0)
