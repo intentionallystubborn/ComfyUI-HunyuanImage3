@@ -98,14 +98,29 @@ class LayerLookahead:
             comfy.model_management.ensure_pin_registerable(size)
         self.pending[index] = (stream, modules)
 
+    def wait_current(self, position):
+        """Ensure the current layer is faulted and ready on the compute stream."""
+        if not self.enabled:
+            return
+        cur_index = self.order[position]
+        if cur_index not in self.pending:
+            self._issue(cur_index, position)
+        stream, _ = self.pending[cur_index]
+        comfy.model_management.sync_stream(self.device, stream)
+
+    def prefetch_next(self, position):
+        """Issue lookahead faults for the upcoming layer(s) (idempotent)."""
+        if not self.enabled:
+            return
+        for ahead in range(1, self.depth + 1):
+            if position + ahead < len(self.order):
+                self._issue(self.order[position + ahead], position + ahead)
+
     def before(self, position):
         if not self.enabled:
             return
-        for ahead in range(self.depth + 1):    # the current layer is already in flight, except the first
-            if position + ahead < len(self.order):
-                self._issue(self.order[position + ahead], position + ahead)
-        stream, _ = self.pending[self.order[position]]
-        comfy.model_management.sync_stream(self.device, stream)
+        self.wait_current(position)
+        self.prefetch_next(position)
 
     def after(self, position):
         if not self.enabled:

@@ -124,14 +124,29 @@ def build_suffix_embeddings(model, sequence, latents, timestep, guidance, timest
     from .ops import embed_tokens
 
     ids = sequence["ids"][prefix_len:]
-    embeds = embed_tokens(model.model.wte, ids.unsqueeze(0))
-    dtype = embeds.dtype
+    suffix_len = ids.shape[0]
+    dtype = latents.dtype
+    device = latents.device
+
+    # Avoid a 4k+ token wte lookup when nearly every suffix slot is overwritten below.
+    embeds = torch.empty((1, suffix_len, model.config.hidden_size), dtype=dtype, device=device)
+    img_slice = sequence["image_slice"]
+    gen_start = img_slice.start - prefix_len
+    gen_stop = img_slice.stop - prefix_len
+    overwritten = {sequence["timestep_position"] - prefix_len}
+    if sequence["guidance_position"] is not None:
+        overwritten.add(sequence["guidance_position"] - prefix_len)
+    if sequence["timestep_r_position"] is not None:
+        overwritten.add(sequence["timestep_r_position"] - prefix_len)
+    keep_idx = [i for i in range(suffix_len) if not (gen_start <= i < gen_stop) and i not in overwritten]
+    if keep_idx:
+        keep_t = torch.tensor(keep_idx, dtype=torch.long, device=device)
+        embeds[0, keep_t] = embed_tokens(model.model.wte, ids[keep_t].unsqueeze(0), dtype=dtype)[0]
 
     image_emb, token_h, token_w = model.patch_embed(latents.to(dtype), model.time_embed(timestep))
     assert (token_h, token_w) == (sequence["token_height"], sequence["token_width"]), \
         f"patch_embed grid {token_h}x{token_w} != sequence grid"
-    img_slice = sequence["image_slice"]
-    embeds[0, img_slice.start - prefix_len:img_slice.stop - prefix_len] = image_emb[0].to(dtype)
+    embeds[0, gen_start:gen_stop] = image_emb[0].to(dtype)
     embeds[0, sequence["timestep_position"] - prefix_len] = model.timestep_emb(timestep)[0].to(dtype)
     if sequence["guidance_position"] is not None:
         embeds[0, sequence["guidance_position"] - prefix_len] = model.guidance_emb(guidance)[0].to(dtype)

@@ -571,6 +571,8 @@ def test_vae_fused_silu_matches_swish():
 
     block = HunyuanImage3VAEResnetBlock(32, 32, operations=comfy.ops.disable_weight_init)
     with torch.no_grad():
+        for p in block.parameters():
+            p.copy_(torch.randn(p.shape) * 0.05)
         got = block(x)
         h = block.norm1(x)
         h = block.conv1(h * torch.sigmoid(h))
@@ -905,3 +907,132 @@ def test_expert_decode_cache_host_pin_lru_matches_exact():
     assert torch.equal(out_a2, ref_for([0, 1]))
     assert pageable_misses == 4 and host_pin_hits == 2 and host_len == 4
     assert len(cache._host_entries) == 0
+
+
+def test_fast_moe_bank_w4a8_matches_bank_linear():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for direct chunked W4A8 MoE bank test")
+    import comfy.ops
+    from comfy.ldm.hunyuan_image_3.model import _bank_linear, _swiglu
+    from comfy.ldm.hunyuan_image_3.ops import fast_moe_bank_w4a8
+    from comfy.quant_ops import AsymW4A8Int8Layout
+
+    torch.manual_seed(23)
+    num_experts, hidden, inter = 5, 256, 256
+    ops_cls = comfy.ops.mixed_precision_ops({}, torch.bfloat16)
+    gu_mod = ops_cls.MoEExperts(num_experts, hidden, 2 * inter, bias=False, device="cpu")
+    dn_mod = ops_cls.MoEExperts(num_experts, inter, hidden, bias=False, device="cpu")
+
+    def build_bank(out_dim, in_dim):
+        qs, s_rels, s_chans = [], [], []
+        cb_ref = None
+        for _ in range(num_experts):
+            w = torch.randn(out_dim, in_dim, device="cuda", dtype=torch.bfloat16) * 0.05
+            q, p = AsymW4A8Int8Layout.quantize(w, group_size=16, convrot_groupsize=256, codebook_tensor=cb_ref)
+            if cb_ref is None:
+                cb_ref = p.codebook
+            qs.append(q.cpu())
+            s_rels.append(p.scale.cpu())
+            s_chans.append(p.s_channel.cpu())
+        conf = torch.tensor(list(b'{"format": "asym_w4a8_int8", "group_size": 16, "convrot_groupsize": 256}'),
+                            dtype=torch.uint8)
+        return {
+            "weight": torch.stack(qs, dim=0),
+            "weight_s_rel": torch.stack(s_rels, dim=0),
+            "weight_s_channel": torch.stack(s_chans, dim=0),
+            "weight_codebook": cb_ref.cpu(),
+            "comfy_quant": conf,
+        }
+
+    gu_mod.load_state_dict(build_bank(2 * inter, hidden), strict=False)
+    dn_mod.load_state_dict(build_bank(hidden, inter), strict=False)
+
+    # Counts cover: 0 (skip), 1 & 4 (GEMV), 16 (linear_chunked), 600 (convrot64 + gemm_chunked).
+    counts = [0, 1, 4, 16, 600]
+    total = sum(counts)
+    sorted_flat = torch.randn(total, hidden, device="cuda", dtype=torch.bfloat16)
+    weight_sorted = torch.rand(total, 1, device="cuda", dtype=torch.bfloat16)
+    ref_out = torch.empty_like(sorted_flat)
+    got_out = torch.empty_like(sorted_flat)
+
+    with gu_mod.bank_resident(sorted_flat) as gu_e, dn_mod.bank_resident(sorted_flat) as dn_e:
+        start = 0
+        for e_idx, c in enumerate(counts):
+            if not c:
+                continue
+            rows = slice(start, start + c)
+            start += c
+            gu_out = _bank_linear(gu_e, sorted_flat[rows], e_idx)
+            dn_out = _bank_linear(dn_e, _swiglu(gu_out), e_idx)
+            torch.mul(dn_out, weight_sorted[rows], out=ref_out[rows])
+        ran = fast_moe_bank_w4a8(gu_e, dn_e, sorted_flat, weight_sorted, got_out, counts, _swiglu)
+
+    assert ran is True
+    assert torch.equal(got_out, ref_out)
+
+
+def test_build_suffix_embeddings_matches_full_embeddings():
+    from comfy.ldm.hunyuan_image_3.model import HunyuanImage3
+    from comfy.ldm.hunyuan_image_3.ops import QuantlessMoEOps
+    from comfy.ldm.hunyuan_image_3.pipeline import build_input_embeddings, build_suffix_embeddings
+    from test_hunyuan_image_3 import make_params
+
+    torch.manual_seed(29)
+    params = make_params(vocab_size=64, patch_embed_hidden_dim=32, num_hidden_layers=1,
+                         num_experts=2, moe_topk=1, moe_intermediate_size=16, hidden_size=32,
+                         num_attention_heads=4, num_key_value_heads=2, attention_head_dim=8,
+                         vae_latent_channels=32, image_token_id=10, cfg_distilled=True, use_meanflow=True)
+    model = HunyuanImage3(params, dtype=torch.float32, device="cpu", operations=QuantlessMoEOps)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.copy_(torch.randn(p.shape) * 0.05)
+
+    latents = torch.randn(1, 32, 2, 2)
+    timestep = torch.tensor([500.0])
+    guidance = torch.tensor([2500.0])
+    timestep_r = torch.tensor([300.0])
+
+    for trailing in ([], [12, 13]):
+        ids = torch.tensor([1, 2, 3, 4, 5, 6, 10, 10, 10, 10] + trailing)
+        prefix_len = 3
+        seq = {
+            "ids": ids,
+            "image_slice": slice(6, 10),
+            "token_height": 2,
+            "token_width": 2,
+            "timestep_position": 3,
+            "guidance_position": 4,
+            "timestep_r_position": 5,
+            "cond_blocks": [],
+        }
+        full = build_input_embeddings(model, seq, latents, timestep, guidance, timestep_r)
+        got = build_suffix_embeddings(model, seq, latents, timestep, guidance, timestep_r, prefix_len)
+        torch.testing.assert_close(got, full[:, prefix_len:], atol=0, rtol=0)
+
+
+def test_lookahead_wait_and_prefetch_order():
+    from comfy.ldm.hunyuan_image_3.lookahead import LayerLookahead
+
+    layers = [torch.nn.Identity() for _ in range(3)]
+    la = LayerLookahead(layers, [0, 1, 2], torch.device("cpu"), enabled=False)
+    la.enabled = True
+    issued = []
+
+    def fake_issue(index, position):
+        if index not in la.pending:
+            issued.append((index, position))
+            la.pending[index] = (None, [])
+
+    la._issue = fake_issue
+    la.wait_current(0)
+    assert issued == [(0, 0)]
+    la.prefetch_next(0)
+    assert issued == [(0, 0), (1, 1)]
+    # Calling prefetch_next again for the same position is idempotent.
+    la.prefetch_next(0)
+    assert issued == [(0, 0), (1, 1)]
+    la.pending.pop(0)
+    la.wait_current(1)
+    assert issued == [(0, 0), (1, 1)]
+    la.prefetch_next(1)
+    assert issued == [(0, 0), (1, 1), (2, 2)]

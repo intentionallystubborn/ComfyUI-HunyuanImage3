@@ -21,7 +21,7 @@ from comfy.ldm.modules.attention import optimized_attention_masked
 
 from .lookahead import LayerLookahead
 from .ops import (expert_linear_sliced, fast_apply_rope_split_half, fast_decode_linear,
-                  get_active_decode_state, is_sliced_eligible)
+                  fast_moe_bank_w4a8, get_active_decode_state, is_sliced_eligible)
 
 
 @dataclass
@@ -735,7 +735,14 @@ class DiffusionRunCache:
         self._mask = None
         self._suffix_mask = None
         self._freqs = None
+        self._sigmas = None
         self._prefix_entries = collections.OrderedDict()
+
+    def get_or_build_sigmas(self, sample_sigmas):
+        key = (id(sample_sigmas), sample_sigmas.data_ptr(), sample_sigmas.numel())
+        if self._sigmas is None or self._sigmas[0] != key:
+            self._sigmas = (key, sample_sigmas.detach().cpu().tolist())
+        return self._sigmas[1]
 
     def get_or_build_mask(self, key, builder):
         if self._mask is None or self._mask[0] != key:
@@ -792,6 +799,7 @@ class DiffusionRunCache:
         self._mask = None
         self._suffix_mask = None
         self._freqs = None
+        self._sigmas = None
         self._prefix_entries.clear()
 
 
@@ -923,7 +931,7 @@ class HunyuanImage3MoE(nn.Module):
             bias=False, device=device, dtype=dtype,
         )
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states, prefetch_next=None):
         bsz, seq_len, hidden_size = hidden_states.shape
         flat = hidden_states.reshape(-1, hidden_size)
         top_k_weights, top_k_index = self.gate(flat)
@@ -966,7 +974,12 @@ class HunyuanImage3MoE(nn.Module):
         num_tokens = flat.shape[0]
         routing = top_k_index.t().reshape(-1)                     # position q = slot * num_tokens + token
         order = torch.sort(routing, stable=True).indices
-        counts = torch.bincount(routing, minlength=self.num_experts).tolist()
+        counts_t = torch.zeros(self.num_experts, dtype=torch.int32, device=routing.device)
+        counts_t.scatter_add_(0, routing, torch.ones(1, dtype=torch.int32, device=routing.device).expand_as(routing))
+        counts = counts_t.tolist()
+        # Issue next layer's H2D lookahead right after the routing sync so it overlaps with this MoE compute.
+        if prefetch_next is not None:
+            prefetch_next()
         token_sorted = order % num_tokens
         slot_sorted = order // num_tokens
         dest_sorted = token_sorted * self.top_k + slot_sorted
@@ -995,15 +1008,22 @@ class HunyuanImage3MoE(nn.Module):
         # the bank for every one of them (see `ops.expert_linear_sliced`)
         linear = _bank_linear if full_bank else expert_linear_sliced
         with gate_up_bank as gate_up_experts, down_bank as down_experts:
-            start = 0
-            for expert_index, count in enumerate(counts):
-                if not count:
-                    continue
-                rows = slice(start, start + count)
-                start += count
-                gate_up = linear(gate_up_experts, sorted_flat[rows], expert_index)
-                expert_out = linear(down_experts, _swiglu(gate_up), expert_index)
-                sorted_out[rows] = (expert_out * weight_sorted[rows]).to(sorted_out.dtype)
+            if not (full_bank and fast_moe_bank_w4a8(
+                    gate_up_experts, down_experts, sorted_flat, weight_sorted,
+                    sorted_out, counts, _swiglu)):
+                start = 0
+                for expert_index, count in enumerate(counts):
+                    if not count:
+                        continue
+                    rows = slice(start, start + count)
+                    start += count
+                    gate_up = linear(gate_up_experts, sorted_flat[rows], expert_index)
+                    expert_out = linear(down_experts, _swiglu(gate_up), expert_index)
+                    if (expert_out.dtype == sorted_out.dtype
+                            and not expert_out.requires_grad and not weight_sorted.requires_grad):
+                        torch.mul(expert_out, weight_sorted[rows], out=sorted_out[rows])
+                    else:
+                        sorted_out[rows] = (expert_out * weight_sorted[rows]).to(sorted_out.dtype)
         del sorted_flat
         combined = torch.empty_like(sorted_out)
         combined[dest_sorted] = sorted_out
@@ -1025,12 +1045,13 @@ class HunyuanImage3DecoderLayer(nn.Module):
         self.post_attention_layernorm = operations.RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device)
         self.mlp = HunyuanImage3MoE(config, dtype=dtype, device=device, operations=operations)
 
-    def forward(self, hidden_states, freqs, attention_mask=None, kv_cache=None, qk_scale=None, hap=None):
+    def forward(self, hidden_states, freqs, attention_mask=None, kv_cache=None, qk_scale=None, hap=None,
+                prefetch_next=None):
         residual = hidden_states
         hidden_states = self.self_attn(self.input_layernorm(hidden_states), freqs, attention_mask, kv_cache, qk_scale, hap)
         hidden_states = residual + hidden_states
         residual = hidden_states
-        hidden_states = self.mlp(self.post_attention_layernorm(hidden_states))
+        hidden_states = self.mlp(self.post_attention_layernorm(hidden_states), prefetch_next=prefetch_next)
         return residual + hidden_states
 
 
@@ -1073,10 +1094,17 @@ class HunyuanImage3Model(nn.Module):
             and (transformer_options or {}).get("prefetch_dynamic_vbars", False))
         try:
             for position, index in enumerate(order):
-                lookahead.before(position)
-                out = self.layers[index](hidden_states, freqs, attention_mask,
-                                         None if kv_cache is None else kv_cache[index], qk_scale,
-                                         None if hap is None else (hap, index))
+                lookahead.wait_current(position)
+                if lookahead.enabled:
+                    pn = lambda p=position: lookahead.prefetch_next(p)
+                    out = self.layers[index](hidden_states, freqs, attention_mask,
+                                             None if kv_cache is None else kv_cache[index], qk_scale,
+                                             None if hap is None else (hap, index), prefetch_next=pn)
+                    lookahead.prefetch_next(position)
+                else:
+                    out = self.layers[index](hidden_states, freqs, attention_mask,
+                                             None if kv_cache is None else kv_cache[index], qk_scale,
+                                             None if hap is None else (hap, index))
                 hidden_states = torch.lerp(hidden_states, out, scale) if position in repeats and scale != 1.0 else out
                 lookahead.after(position)
         finally:
@@ -1161,9 +1189,13 @@ class HunyuanImage3(nn.Module):
         sigmas = transformer_options.get("sigmas")
         if sample_sigmas is None or sigmas is None:
             raise ValueError("HunyuanImage3 needs the sampler's schedule (sample_sigmas) to resolve timestep_r")
-        index = torch.where(sigmas.flatten()[0] == sample_sigmas)[0]
+        run_cache = (None if os.environ.get("HUNYUAN_IMAGE_3_NO_DIFFUSION_CACHE")
+                     else transformer_options.get("hy3_run_cache"))
+        sigmas_list = (run_cache.get_or_build_sigmas(sample_sigmas)
+                       if run_cache is not None else sample_sigmas.detach().cpu().tolist())
+        sigma_val = float(sigmas.flatten()[0].item())
         # Guard against IndexError when a sampler evaluates an intermediate sigma not in sample_sigmas.
-        idx = index[0] if index.numel() > 0 else 0
+        idx = next((i for i, sv in enumerate(sigmas_list) if sv == sigma_val), 0)
         timestep_r = (sample_sigmas[idx + 1] * NUM_TRAIN_TIMESTEPS).reshape(1).to(device=device, dtype=torch.float32)
 
         # Spectrum skips the block stack on some steps and forecasts the image hidden states instead.
@@ -1171,7 +1203,7 @@ class HunyuanImage3(nn.Module):
         # sampler that calls the model more than once per step still follows one plan and both guidance
         # passes agree on which steps run.
         spectrum = transformer_options.get("hy3_spectrum")
-        step_index = int(index[0]) if index is not None and index.numel() > 0 else 0
+        step_index = int(idx)
         key = t = None
         run_stack = True
         if spectrum is not None:
@@ -1194,8 +1226,6 @@ class HunyuanImage3(nn.Module):
             # whole remaining cost
             image_hidden = spectrum.predict(key, t, step_index)
         else:
-            run_cache = (None if os.environ.get("HUNYUAN_IMAGE_3_NO_DIFFUSION_CACHE")
-                         else transformer_options.get("hy3_run_cache"))
             sega = "hy3_sega" in transformer_options
             dype_sigma = float(sigmas.flatten()[0]) if "hy3_dype" in transformer_options else None
             rope_info_key = tuple((s.start, s.stop, hw[0], hw[1]) for s, hw in step["rope_image_info"])

@@ -78,9 +78,13 @@ class QuantlessMoEOps(comfy.ops.disable_weight_init):
 # ------------------------------------------------------------------- direct W4A8 decode helpers
 
 _W4A8_DIRECT_OK = False
+_W4A8_CHUNKED_DIRECT_OK = False
 _CK_W4A8_C = None
 _CK_DTYPE_TO_CODE = None
 _CK_WRAP_DLPACK = None
+_CK_WEIGHT_CHUNK_COLS = None
+_CK_FAST_ACT_OK = None
+_CK_ACT_WEIGHT_ARG = None
 _CK_ROPE_IMPL = None
 _W4A8_DIRECT_TRIED = False
 _CK_ROPE_TRIED = False
@@ -88,7 +92,9 @@ _W4A8_SCRATCH = threading.local()
 
 
 def _init_w4a8_direct():
-    global _W4A8_DIRECT_OK, _CK_W4A8_C, _CK_DTYPE_TO_CODE, _CK_WRAP_DLPACK, _W4A8_DIRECT_TRIED
+    global _W4A8_DIRECT_OK, _W4A8_CHUNKED_DIRECT_OK, _CK_W4A8_C, _CK_DTYPE_TO_CODE
+    global _CK_WRAP_DLPACK, _CK_WEIGHT_CHUNK_COLS, _CK_FAST_ACT_OK, _CK_ACT_WEIGHT_ARG
+    global _W4A8_DIRECT_TRIED
     if _W4A8_DIRECT_TRIED:
         return _W4A8_DIRECT_OK
     _W4A8_DIRECT_TRIED = True
@@ -103,8 +109,19 @@ def _init_w4a8_direct():
             _CK_DTYPE_TO_CODE = _ckc.DTYPE_TO_CODE
             _CK_WRAP_DLPACK = _ckc._wrap_for_dlpack
             _W4A8_DIRECT_OK = True
+            if (hasattr(_ckc._C, "w4a8_codebook_linear_chunked")
+                    and hasattr(_ckc._C, "w4a8_codebook_gemm_chunked")
+                    and hasattr(_ckc._C, "quantize_int8_rowwise_convrot64")
+                    and hasattr(_ckc, "_w4a8_weight_chunk_cols")
+                    and hasattr(_ckc, "_w4a8_fast_act_ok")
+                    and hasattr(_ckc, "_act_weight_arg")):
+                _CK_WEIGHT_CHUNK_COLS = _ckc._w4a8_weight_chunk_cols
+                _CK_FAST_ACT_OK = _ckc._w4a8_fast_act_ok
+                _CK_ACT_WEIGHT_ARG = _ckc._act_weight_arg
+                _W4A8_CHUNKED_DIRECT_OK = True
     except (ImportError, AttributeError):
         _W4A8_DIRECT_OK = False
+        _W4A8_CHUNKED_DIRECT_OK = False
     return _W4A8_DIRECT_OK
 
 
@@ -260,6 +277,171 @@ def fast_decode_linear(module, x):
     if w.dtype == x.dtype and (b is None or (b.device == x.device and b.dtype == x.dtype)):
         return F.linear(x, w, b)
     return module(x)
+
+
+def fast_moe_bank_w4a8(gate_up_experts, down_experts, sorted_flat, weight_sorted,
+                       sorted_out, counts, swiglu_fn):
+    """Run a resident flat W4A8 MoE expert bank directly, reusing scratch and skipping QuantizedTensor dispatch.
+
+    Returns `True` if executed, or `False` to fall back to the generic `_bank_linear` loop.
+    """
+    _init_w4a8_direct()
+    if (not _W4A8_CHUNKED_DIRECT_OK or not sorted_flat.is_cuda
+            or sorted_flat.dtype not in _CK_DTYPE_TO_CODE
+            or getattr(gate_up_experts, "_full_precision_mm", False)
+            or getattr(down_experts, "_full_precision_mm", False)):
+        return False
+    gu_res = getattr(gate_up_experts, "_resident_bank", None)
+    dn_res = getattr(down_experts, "_resident_bank", None)
+    if gu_res is None or dn_res is None:
+        return False
+    gu_w, gu_b = gu_res
+    dn_w, dn_b = dn_res
+    if (gu_b is not None or dn_b is not None
+            or not _is_simple_w4a8(gu_w) or not _is_simple_w4a8(dn_w)
+            or gu_w._qdata.ndim != 2 or dn_w._qdata.ndim != 2
+            or not gu_w._qdata.is_cuda or not dn_w._qdata.is_cuda):
+        return False
+
+    nonzero_counts = [c for c in counts if c]
+    if not nonzero_counts:
+        return True
+
+    device = sorted_flat.device
+    dev_idx = device.index
+    out_dtype = sorted_flat.dtype
+    out_code = _CK_DTYPE_TO_CODE[out_dtype]
+
+    gu_p = gu_w._params
+    dn_p = dn_w._params
+    gu_q = gu_w._qdata
+    gu_s_u8 = gu_p.scale.view(torch.uint8)
+    gu_c = gu_p.s_channel
+    gu_cb = gu_p.codebook
+    if gu_cb is not None and gu_cb.device != device:
+        gu_cb = gu_cb.detach().to(device=device).contiguous()
+    gu_gs, gu_cg = gu_p.group_size, gu_p.convrot_groupsize
+    gu_n = gate_up_experts.out_features
+    gu_k = gate_up_experts.in_features
+
+    dn_q = dn_w._qdata
+    dn_s_u8 = dn_p.scale.view(torch.uint8)
+    dn_c = dn_p.s_channel
+    dn_cb = dn_p.codebook
+    if dn_cb is not None and dn_cb.device != device:
+        dn_cb = dn_cb.detach().to(device=device).contiguous()
+    dn_gs, dn_cg = dn_p.group_size, dn_p.convrot_groupsize
+    dn_n = down_experts.out_features
+    dn_k = down_experts.in_features
+
+    max_m = max(nonzero_counts)
+    gu_out_buf = torch.empty((max_m, gu_n), dtype=out_dtype, device=device)
+    dn_out_buf = torch.empty((max_m, dn_n), dtype=out_dtype, device=device)
+    xq_raw = torch.empty((max_m * max(gu_k, dn_k),), dtype=torch.int8, device=device)
+    xs_buf = torch.empty((max_m, 1), dtype=torch.float32, device=device)
+    max_ws = 0
+    for c in nonzero_counts:
+        if c > 8:
+            gu_ws = min(_CK_WEIGHT_CHUNK_COLS(c, gu_n, dev_idx), gu_n) * gu_k
+            dn_ws = min(_CK_WEIGHT_CHUNK_COLS(c, dn_n, dev_idx), dn_n) * dn_k
+            if gu_ws > max_ws:
+                max_ws = gu_ws
+            if dn_ws > max_ws:
+                max_ws = dn_ws
+    ws_raw = torch.empty((max_ws,), dtype=torch.int8, device=device) if max_ws > 0 else None
+    empty_act_w = _CK_ACT_WEIGHT_ARG(None, None, device, out_dtype)
+    stream_ptr = torch.cuda.current_stream(device).cuda_stream
+
+    def _run_mat(x_2d, q_e, s_e, c_e, cb, gs, cg, n_out, k_in, out_slice, xq_slice, xs_slice):
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        m = x_2d.shape[0]
+        # DLPack PyCapsules are single-use, so wrap codebook freshly on each kernel call.
+        cb_cap = _CK_WRAP_DLPACK(cb) if cb is not None else None
+        if m <= 8:
+            used = _CK_W4A8_C.w4a8_codebook_gemv(
+                _CK_WRAP_DLPACK(x_2d),
+                _CK_WRAP_DLPACK(xq_slice),
+                _CK_WRAP_DLPACK(xs_slice),
+                _CK_WRAP_DLPACK(q_e),
+                _CK_WRAP_DLPACK(s_e),
+                cb_cap,
+                _CK_WRAP_DLPACK(c_e),
+                None,
+                _CK_WRAP_DLPACK(out_slice),
+                cg, gs, out_code, stream_ptr,
+            )
+        else:
+            chunk_cols = _CK_WEIGHT_CHUNK_COLS(m, n_out, dev_idx)
+            ws_cols = min(chunk_cols, n_out)
+            workspace = ws_raw[:ws_cols * k_in].view(ws_cols, k_in)
+            if _CK_FAST_ACT_OK(x_2d, m, k_in, cg):
+                _CK_W4A8_C.quantize_int8_rowwise_convrot64(
+                    _CK_WRAP_DLPACK(x_2d),
+                    _CK_WRAP_DLPACK(xq_slice),
+                    _CK_WRAP_DLPACK(xs_slice),
+                    cg, False, 0, 0,
+                    _CK_WRAP_DLPACK(empty_act_w),
+                    0.0, stream_ptr,
+                )
+                used = _CK_W4A8_C.w4a8_codebook_gemm_chunked(
+                    _CK_WRAP_DLPACK(xq_slice),
+                    _CK_WRAP_DLPACK(q_e),
+                    _CK_WRAP_DLPACK(s_e),
+                    cb_cap,
+                    _CK_WRAP_DLPACK(c_e),
+                    _CK_WRAP_DLPACK(xs_slice.reshape(m)),
+                    None,
+                    _CK_WRAP_DLPACK(workspace),
+                    _CK_WRAP_DLPACK(out_slice),
+                    gs, chunk_cols, out_code, stream_ptr, False,
+                )
+            else:
+                used = _CK_W4A8_C.w4a8_codebook_linear_chunked(
+                    _CK_WRAP_DLPACK(x_2d),
+                    _CK_WRAP_DLPACK(xq_slice),
+                    _CK_WRAP_DLPACK(xs_slice),
+                    _CK_WRAP_DLPACK(q_e),
+                    _CK_WRAP_DLPACK(s_e),
+                    cb_cap,
+                    _CK_WRAP_DLPACK(c_e),
+                    None,
+                    _CK_WRAP_DLPACK(workspace),
+                    _CK_WRAP_DLPACK(out_slice),
+                    cg, gs, chunk_cols, out_code, stream_ptr, False,
+                )
+        if not used:
+            from comfy_kitchen.tensor import w4a8_int8_linear
+            out_slice.copy_(w4a8_int8_linear(
+                x_2d, q_e, s_e.view(torch.float8_e4m3fn), c_e,
+                codebook=cb, group_size=gs, convrot_groupsize=cg, out_dtype=out_dtype))
+
+    same_dtype = (out_dtype == sorted_out.dtype)
+    start = 0
+    for expert_index, count in enumerate(counts):
+        if not count:
+            continue
+        rows = slice(start, start + count)
+        start += count
+        gu_rows = slice(expert_index * gu_n, (expert_index + 1) * gu_n)
+        dn_rows = slice(expert_index * dn_n, (expert_index + 1) * dn_n)
+
+        gu_slice = gu_out_buf[:count]
+        dn_slice = dn_out_buf[:count]
+        _run_mat(
+            sorted_flat[rows],
+            gu_q[gu_rows], gu_s_u8[gu_rows], gu_c[gu_rows], gu_cb,
+            gu_gs, gu_cg, gu_n, gu_k, gu_slice, xq_raw[:count * gu_k].view(count, gu_k), xs_buf[:count])
+        act = swiglu_fn(gu_slice)
+        _run_mat(
+            act,
+            dn_q[dn_rows], dn_s_u8[dn_rows], dn_c[dn_rows], dn_cb,
+            dn_gs, dn_cg, dn_n, dn_k, dn_slice, xq_raw[:count * dn_k].view(count, dn_k), xs_buf[:count])
+        if same_dtype:
+            torch.mul(dn_slice, weight_sorted[rows], out=sorted_out[rows])
+        else:
+            sorted_out[rows] = (dn_slice * weight_sorted[rows]).to(sorted_out.dtype)
+    return True
 
 
 def _matmul(module, input, weight, bias):
