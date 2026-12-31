@@ -79,9 +79,10 @@ def build_input_embeddings(model, sequence, latents, timestep, guidance, timeste
     generated block.
     """
     from .model import _as_list
+    from .ops import embed_tokens
 
     ids = sequence["ids"]
-    embeds = model.model.wte(ids.unsqueeze(0))
+    embeds = embed_tokens(model.model.wte, ids.unsqueeze(0))
     dtype, device = embeds.dtype, ids.device
 
     if latents is not None:
@@ -113,8 +114,41 @@ def build_input_embeddings(model, sequence, latents, timestep, guidance, timeste
             f"conditioning patch_embed grid {cond_h}x{cond_w} != sequence grid"
         embeds[0, block["vae_slice"]] = cond_emb[0].to(dtype)
         embeds[0, block["timestep_position"]] = clean_timestep
-        embeds[0, block["vit_slice"]] = vit.reshape(-1, embeds.shape[-1]).to(device=device, dtype=dtype)
+        # Guard against shape mismatch when padded tower tokens exceed the slice length.
+        embeds[0, block["vit_slice"]] = vit.reshape(-1, embeds.shape[-1]).to(device=device, dtype=dtype)[:block["vit_slice"].stop - block["vit_slice"].start]
     return embeds
+
+
+def build_suffix_embeddings(model, sequence, latents, timestep, guidance, timestep_r, prefix_len):
+    """Build embeddings for the dynamic suffix `[prefix_len:]` when prefix K/V are cached."""
+    from .ops import embed_tokens
+
+    ids = sequence["ids"][prefix_len:]
+    embeds = embed_tokens(model.model.wte, ids.unsqueeze(0))
+    dtype = embeds.dtype
+
+    image_emb, token_h, token_w = model.patch_embed(latents.to(dtype), model.time_embed(timestep))
+    assert (token_h, token_w) == (sequence["token_height"], sequence["token_width"]), \
+        f"patch_embed grid {token_h}x{token_w} != sequence grid"
+    img_slice = sequence["image_slice"]
+    embeds[0, img_slice.start - prefix_len:img_slice.stop - prefix_len] = image_emb[0].to(dtype)
+    embeds[0, sequence["timestep_position"] - prefix_len] = model.timestep_emb(timestep)[0].to(dtype)
+    if sequence["guidance_position"] is not None:
+        embeds[0, sequence["guidance_position"] - prefix_len] = model.guidance_emb(guidance)[0].to(dtype)
+    if sequence["timestep_r_position"] is not None:
+        embeds[0, sequence["timestep_r_position"] - prefix_len] = model.timestep_r_emb(timestep_r)[0].to(dtype)
+    return embeds
+
+
+def build_suffix_attention_mask(prefix_len, seq_len, image_slice, dtype, device):
+    """Additive float mask `(1, 1, suffix_len, seq_len)` for suffix queries against cached prefix + suffix."""
+    suffix_len = seq_len - prefix_len
+    keep = torch.ones(suffix_len, seq_len, dtype=torch.bool, device=device)
+    keep[:, prefix_len:] = torch.ones(suffix_len, suffix_len, dtype=torch.bool, device=device).tril(diagonal=0)
+    gen_start = image_slice.start - prefix_len
+    gen_stop = image_slice.stop - prefix_len
+    keep[gen_start:gen_stop, image_slice.start:image_slice.stop] = True
+    return torch.zeros(1, 1, suffix_len, seq_len, dtype=dtype, device=device).masked_fill(~keep, float("-inf"))
 
 
 def build_attention_mask(sequence, seq_len, dtype, device):

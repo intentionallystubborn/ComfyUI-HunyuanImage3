@@ -1,6 +1,8 @@
 # https://huggingface.co/tencent/HunyuanImage-3.0-Instruct-Distil
+import collections
 import logging
 import math
+import os
 import re
 from dataclasses import dataclass
 
@@ -18,7 +20,7 @@ import contextlib
 from comfy.ldm.modules.attention import optimized_attention_masked
 
 from .lookahead import LayerLookahead
-from .ops import expert_linear_sliced
+from .ops import expert_linear_sliced, get_active_decode_state, is_sliced_eligible
 
 
 @dataclass
@@ -651,6 +653,147 @@ class UNetUp(nn.Module):
         return self.model[1](x)
 
 
+class LayerKVCache:
+    """Pre-allocated growing KV cache for one transformer layer during autoregressive decode.
+
+    Avoids per-token `torch.cat` reallocation and copies over the entire history across 32 layers.
+    """
+
+    def __init__(self, max_len, initial_cap=None):
+        self.max_len = int(max_len)
+        self.initial_cap = int(initial_cap) if initial_cap is not None else self.max_len
+        self.k = None
+        self.v = None
+        self.length = 0
+
+    def update(self, key, value):
+        seq = key.shape[2]
+        end = self.length + seq
+        if self.k is None:
+            cap = max(end, self.initial_cap)
+            bsz, kv_heads, _, head_dim = key.shape
+            self.k = torch.empty((bsz, kv_heads, cap, head_dim), dtype=key.dtype, device=key.device)
+            self.v = torch.empty((bsz, kv_heads, cap, head_dim), dtype=value.dtype, device=value.device)
+        elif end > self.k.shape[2]:
+            cur = self.k.shape[2]
+            new_cap = max(end, min(self.max_len, cur * 2) if cur < self.max_len else cur * 2)
+            bsz, kv_heads, _, head_dim = key.shape
+            new_k = torch.empty((bsz, kv_heads, new_cap, head_dim), dtype=key.dtype, device=key.device)
+            new_v = torch.empty((bsz, kv_heads, new_cap, head_dim), dtype=value.dtype, device=value.device)
+            new_k[:, :, :self.length] = self.k[:, :, :self.length]
+            new_v[:, :, :self.length] = self.v[:, :, :self.length]
+            self.k, self.v = new_k, new_v
+        self.k[:, :, self.length:end] = key
+        self.v[:, :, self.length:end] = value
+        self.length = end
+        return self.k[:, :, :end], self.v[:, :, :end]
+
+
+    def rollback(self, discard):
+        """Discard the last `discard` cached positions (used when speculative tokens are rejected)."""
+        self.length = max(0, self.length - int(discard))
+
+
+class DiffusionPrefixKV:
+    """Per-layer prefix K/V handle for diffusion steps.
+
+    With `k is None`, step 0 records the static prefix `[0:prefix_len]`. On steps 1..N, `replay`
+    concatenates the cached prefix with the freshly computed suffix without mutating the cache.
+    """
+
+    __slots__ = ("prefix_len", "k", "v")
+
+    def __init__(self, prefix_len, k=None, v=None):
+        self.prefix_len = int(prefix_len)
+        self.k = k
+        self.v = v
+
+    def record(self, key, value):
+        self.k = key[:, :, :self.prefix_len].detach().clone()
+        self.v = value[:, :, :self.prefix_len].detach().clone()
+
+    def replay(self, key, value):
+        pk, pv = self.k, self.v
+        if pk.device != key.device:
+            pk = pk.to(key.device)
+            pv = pv.to(key.device)
+        return torch.cat([pk, key], dim=2), torch.cat([pv, value], dim=2)
+
+
+class DiffusionRunCache:
+    """Per-sampling-run cache for attention masks, RoPE tables, and static diffusion prefix K/V.
+
+    Cleared before and after each sampling run by `loader._run_cache_wrapper`. Keeps up to two
+    prefix entries (e.g. CFG positive and negative), offloading the inactive one to CPU when their
+    combined footprint exceeds 1.5 GiB so multi-image CFG does not double VRAM usage.
+    """
+
+    _MAX_VRAM_BYTES = int(1.5 * 2**30)
+
+    def __init__(self):
+        self._mask = None
+        self._suffix_mask = None
+        self._freqs = None
+        self._prefix_entries = collections.OrderedDict()
+
+    def get_or_build_mask(self, key, builder):
+        if self._mask is None or self._mask[0] != key:
+            self._mask = (key, builder())
+        return self._mask[1]
+
+    def get_or_build_suffix_mask(self, key, builder):
+        if self._suffix_mask is None or self._suffix_mask[0] != key:
+            self._suffix_mask = (key, builder())
+        return self._suffix_mask[1]
+
+    def get_or_build_freqs(self, key, builder):
+        if self._freqs is None or self._freqs[0] != key:
+            self._freqs = (key, builder())
+        return self._freqs[1]
+
+    def _offload_others(self, keep_key):
+        total = sum(e["nbytes"] for e in self._prefix_entries.values())
+        if total <= self._MAX_VRAM_BYTES:
+            return
+        for k, entry in self._prefix_entries.items():
+            if k == keep_key:
+                continue
+            if entry["kv"] and entry["kv"][0][0].device.type != "cpu":
+                entry["kv"] = [(kt.cpu(), vt.cpu()) for kt, vt in entry["kv"]]
+
+    def get_prefix(self, key, prefix_ids, device):
+        entry = self._prefix_entries.get(key)
+        if entry is None:
+            return None
+        if prefix_ids is not None:
+            cached_ids = entry["prefix_ids"]
+            if (cached_ids is None or cached_ids.shape != prefix_ids.shape
+                    or not torch.equal(cached_ids, prefix_ids.to(cached_ids.device))):
+                return None
+        self._prefix_entries.move_to_end(key)
+        kv = entry["kv"]
+        if kv and kv[0][0].device != device:
+            self._offload_others(key)
+            kv = [(kt.to(device), vt.to(device)) for kt, vt in kv]
+            entry["kv"] = kv
+        return kv
+
+    def store_prefix(self, key, layers_kv, prefix_ids):
+        nbytes = sum(k.numel() * k.element_size() + v.numel() * v.element_size() for k, v in layers_kv)
+        self._prefix_entries[key] = {"kv": layers_kv, "prefix_ids": prefix_ids, "nbytes": nbytes}
+        self._prefix_entries.move_to_end(key)
+        while len(self._prefix_entries) > 2:
+            self._prefix_entries.popitem(last=False)
+        if len(self._prefix_entries) > 1:
+            self._offload_others(key)
+
+    def clear(self):
+        self._mask = None
+        self._suffix_mask = None
+        self._freqs = None
+        self._prefix_entries.clear()
+
+
 class HunyuanImage3Attention(nn.Module):
     def __init__(self, config, dtype=None, device=None, operations=None):
         super().__init__()
@@ -698,16 +841,29 @@ class HunyuanImage3Attention(nn.Module):
         # only the positions being processed — every row of the prompt on the first call, one row per
         # token after that — and `attention_mask` is None when a single query attends to all keys.
         if kv_cache is not None:
-            if kv_cache[0] is None:
+            if isinstance(kv_cache, DiffusionPrefixKV):
+                if kv_cache.k is None:
+                    kv_cache.record(key, value)
+                else:
+                    key, value = kv_cache.replay(key, value)
+            elif isinstance(kv_cache, LayerKVCache):
+                key, value = kv_cache.update(key, value)
+            elif kv_cache[0] is None:
                 kv_cache[0], kv_cache[1] = key, value
             else:
                 key = torch.cat([kv_cache[0], key], dim=2)
                 value = torch.cat([kv_cache[1], value], dim=2)
                 kv_cache[0], kv_cache[1] = key, value
 
-        key, value = comfy.ops.repeat_kv_for_gqa(key, value, self.num_heads, -3)
+        gqa = self.num_heads != self.num_key_value_heads
+        if attention_mask is None and hap is None and query.shape[2] == 1:
+            return F.scaled_dot_product_attention(query, key, value, enable_gqa=gqa)
+
         if hap is None:
-            return optimized_attention_masked(query, key, value, self.num_heads, attention_mask, skip_reshape=True, skip_output_reshape=True)
+            return optimized_attention_masked(
+                query, key, value, self.num_heads, attention_mask,
+                skip_reshape=True, skip_output_reshape=True, enable_gqa=gqa)
+        key, value = comfy.ops.repeat_kv_for_gqa(key, value, self.num_heads, -3)
         plan, index = hap
         return plan.attend(index, query, key, value, self.num_heads, lambda: optimized_attention_masked(
             query, key, value, self.num_heads, attention_mask, skip_reshape=True, skip_output_reshape=True))
@@ -771,6 +927,35 @@ class HunyuanImage3MoE(nn.Module):
         top_k_weights, top_k_index = self.gate(flat)
         top_k_weights = top_k_weights.to(hidden_states.dtype)
 
+        decode_cache, prefer_resident_bank = get_active_decode_state()
+        if (flat.shape[0] == 1
+                and not hasattr(self.experts_gate_up_proj, "_prefetch")
+                and not prefer_resident_bank):
+            weights = top_k_weights[0]
+            expert_ids = top_k_index[0].tolist()
+            if (decode_cache is not None
+                    and is_sliced_eligible(self.experts_gate_up_proj)
+                    and is_sliced_eligible(self.experts_down_proj)):
+                return decode_cache.run_moe_token(
+                    self, hidden_states, flat, expert_ids, weights, _swiglu)
+            combined = torch.empty((self.top_k, hidden_size),
+                                   dtype=hidden_states.dtype, device=hidden_states.device)
+            for slot_pos, expert_index in enumerate(expert_ids):
+                gate_up = expert_linear_sliced(self.experts_gate_up_proj, flat, expert_index)
+                expert_out = expert_linear_sliced(self.experts_down_proj, _swiglu(gate_up), expert_index)
+                combined[slot_pos] = (expert_out[0] * weights[slot_pos]).to(combined.dtype)
+            return self.shared_mlp(hidden_states) + combined.sum(dim=0).view(bsz, seq_len, hidden_size)
+
+        if (1 < flat.shape[0] <= 8
+                and decode_cache is not None
+                and not hasattr(self.experts_gate_up_proj, "_prefetch")
+                and not prefer_resident_bank
+                and is_sliced_eligible(self.experts_gate_up_proj)
+                and is_sliced_eligible(self.experts_down_proj)
+                and torch.unique(top_k_index).numel() * 2 < self.num_experts):
+            return decode_cache.run_moe_batch(
+                self, hidden_states, flat, top_k_weights, top_k_index, _swiglu)
+
         # Group the (slot, token) routing pairs by expert once per layer. The previous form
         # ran `.item()` + `torch.where` per expert: two GPU->CPU waits for each of 64 experts
         # x 32 layers, leaving the GPU ~35% busy behind one saturated CPU thread. One stable
@@ -786,7 +971,10 @@ class HunyuanImage3MoE(nn.Module):
         weight_sorted = top_k_weights[token_sorted, slot_sorted, None]
         expert_hit = [e for e, c in enumerate(counts) if c]
 
-        combined = torch.zeros((flat.shape[0] * self.top_k, hidden_size), dtype=hidden_states.dtype, device=hidden_states.device)
+        # Pre-gather inputs once and scatter outputs once so the expert loop works on contiguous slices
+        # and avoids zero-filling a large `combined` buffer every layer.
+        sorted_flat = flat[token_sorted]
+        sorted_out = torch.empty_like(sorted_flat)
         # A whole sequence routes to nearly every expert, so one cast of the bank serves all of them, and
         # that is what the bank context is for. A decode step routes to a handful of experts: casting the
         # bank for it would stream every expert in the layer rather than the few the token uses, which at
@@ -794,7 +982,8 @@ class HunyuanImage3MoE(nn.Module):
         # `test_expert_cast_paths_agree` asserts it — so the choice is purely about what gets moved.
         # A bank the layer prefetch already faulted in costs nothing more to use whole, so the bank path
         # takes it whatever the routing says.
-        full_bank = (len(expert_hit) * 2 >= self.num_experts
+        full_bank = (prefer_resident_bank
+                     or len(expert_hit) * 2 >= self.num_experts
                      or hasattr(self.experts_gate_up_proj, "_prefetch"))
         gate_up_bank = (self.experts_gate_up_proj.bank_resident(flat) if full_bank
                         else contextlib.nullcontext(self.experts_gate_up_proj))
@@ -810,9 +999,13 @@ class HunyuanImage3MoE(nn.Module):
                     continue
                 rows = slice(start, start + count)
                 start += count
-                gate_up = linear(gate_up_experts, flat[token_sorted[rows]], expert_index)
+                gate_up = linear(gate_up_experts, sorted_flat[rows], expert_index)
                 expert_out = linear(down_experts, _swiglu(gate_up), expert_index)
-                combined[dest_sorted[rows]] = (expert_out * weight_sorted[rows]).to(combined.dtype)
+                sorted_out[rows] = (expert_out * weight_sorted[rows]).to(sorted_out.dtype)
+        del sorted_flat
+        combined = torch.empty_like(sorted_out)
+        combined[dest_sorted] = sorted_out
+        del sorted_out
 
         # (N * top_k, hidden) then sum, not index_add_ into (N, hidden): measured 2.34e-03 vs 4.00e-03
         # relative error against fp64 for the same inputs, because the reduction accumulates internally
@@ -870,9 +1063,12 @@ class HunyuanImage3Model(nn.Module):
             start, end, scale = loop
             order[end:end] = range(start, end)
             repeats = range(end, 2 * end - start)
+        is_diffusion_kv = bool(kv_cache is not None and len(kv_cache) > 0
+                               and isinstance(kv_cache[0], DiffusionPrefixKV))
         lookahead = LayerLookahead(
             self.layers, order, hidden_states.device,
-            kv_cache is None and (transformer_options or {}).get("prefetch_dynamic_vbars", False))
+            (kv_cache is None or is_diffusion_kv)
+            and (transformer_options or {}).get("prefetch_dynamic_vbars", False))
         try:
             for position, index in enumerate(order):
                 lookahead.before(position)
@@ -945,7 +1141,8 @@ class HunyuanImage3(nn.Module):
         skipped on the steps that state's plan calls skips, and the image hidden states are forecast
         from the steps that did run. Without one, nothing here changes.
         """
-        from .pipeline import NUM_TRAIN_TIMESTEPS, build_attention_mask, build_input_embeddings
+        from .pipeline import (NUM_TRAIN_TIMESTEPS, build_attention_mask, build_input_embeddings,
+                               build_suffix_attention_mask, build_suffix_embeddings)
 
         transformer_options = transformer_options or {}
         if ids is None:
@@ -963,14 +1160,16 @@ class HunyuanImage3(nn.Module):
         if sample_sigmas is None or sigmas is None:
             raise ValueError("HunyuanImage3 needs the sampler's schedule (sample_sigmas) to resolve timestep_r")
         index = torch.where(sigmas.flatten()[0] == sample_sigmas)[0]
-        timestep_r = (sample_sigmas[index[0] + 1] * NUM_TRAIN_TIMESTEPS).reshape(1).to(device=device, dtype=torch.float32)
+        # Guard against IndexError when a sampler evaluates an intermediate sigma not in sample_sigmas.
+        idx = index[0] if index.numel() > 0 else 0
+        timestep_r = (sample_sigmas[idx + 1] * NUM_TRAIN_TIMESTEPS).reshape(1).to(device=device, dtype=torch.float32)
 
         # Spectrum skips the block stack on some steps and forecasts the image hidden states instead.
         # The step index is the sampler's own, taken from the schedule it is actually running, so a
         # sampler that calls the model more than once per step still follows one plan and both guidance
         # passes agree on which steps run.
         spectrum = transformer_options.get("hy3_spectrum")
-        step_index = int(index[0])
+        step_index = int(index[0]) if index is not None and index.numel() > 0 else 0
         key = t = None
         run_stack = True
         if spectrum is not None:
@@ -993,30 +1192,92 @@ class HunyuanImage3(nn.Module):
             # whole remaining cost
             image_hidden = spectrum.predict(key, t, step_index)
         else:
-            mask = build_attention_mask(step, seq_len, dtype, device)
+            run_cache = (None if os.environ.get("HUNYUAN_IMAGE_3_NO_DIFFUSION_CACHE")
+                         else transformer_options.get("hy3_run_cache"))
             sega = "hy3_sega" in transformer_options
-            freqs = build_rope_freqs(seq_len, self.config.attention_head_dim, step["rope_image_info"],
-                                     self.config.rope_theta, device=device,
-                                     dype_sigma=float(sigmas.flatten()[0]) if "hy3_dype" in transformer_options else None,
-                                     sega=sega)
-            embeds = build_input_embeddings(self, step, latents.to(dtype), timestep, guidance, timestep_r,
-                                            cond_latent=cond_latent, cond_vit=cond_vit)
+            dype_sigma = float(sigmas.flatten()[0]) if "hy3_dype" in transformer_options else None
+            rope_info_key = tuple((s.start, s.stop, hw[0], hw[1]) for s, hw in step["rope_image_info"])
+            full_slices_key = tuple((s.start, s.stop) for s in step["full_attention_slices"])
+            freqs_key = (seq_len, rope_info_key, dype_sigma, sega, str(device))
+            mask_key = (seq_len, full_slices_key, dtype, str(device))
+
+            def _build_freqs():
+                return build_rope_freqs(seq_len, self.config.attention_head_dim, step["rope_image_info"],
+                                        self.config.rope_theta, device=device,
+                                        dype_sigma=dype_sigma, sega=sega)
+
+            freqs = (run_cache.get_or_build_freqs(freqs_key, _build_freqs)
+                     if run_cache is not None else _build_freqs())
             if step_index < transformer_options.get("hy3_spa", 0):
                 freqs = build_spa_rope_freqs(seq_len, self.config.attention_head_dim, step["rope_image_info"],
                                              self.config.rope_theta, device=device) or freqs
-            qk_scale = None
-            if sega:
-                qk_scale = sega_qk_scale(embeds[0, step["image_slice"]], step["token_height"], step["token_width"],
-                                         self.config.attention_head_dim, rope_area_scale(step["rope_image_info"]))
             hap = transformer_options.get("hy3_hap")
             if hap is not None:
                 if rope_area_scale(step["rope_image_info"]) > 1.0:
                     hap.begin((seq_len, tuple(step["full_attention_slices"]), step["image_slice"], step["token_width"]))
                 else:
                     hap = None
-            hidden = self.model(embeds, freqs, mask, transformer_options=transformer_options,
-                                loop=transformer_options.get("hy3_loop"), qk_scale=qk_scale, hap=hap)
-            image_hidden = hidden[0, step["image_slice"]]
+
+            loop = transformer_options.get("hy3_loop")
+            prefix_len = step["timestep_position"]
+            can_prefix_kv = (
+                run_cache is not None
+                and prefix_len > 0
+                and x.shape[0] == 1
+                and not sega
+                and "hy3_dype" not in transformer_options
+                and "hy3_spa" not in transformer_options
+                and hap is None
+                and loop is None
+            )
+
+            if can_prefix_kv:
+                uuids = transformer_options.get("uuids")
+                uuids_key = tuple(uuids) if uuids else None
+                cond_key = (
+                    tuple((id(t), tuple(t.shape), t.data_ptr()) for t in cond_latent)
+                    + tuple((id(t), tuple(t.shape), t.data_ptr()) for t in _as_list(cond_vit))
+                )
+                prefix_key = (uuids_key, cond_key, prefix_len, seq_len,
+                              full_slices_key, rope_info_key, dtype, str(device))
+                prefix_ids = None if uuids_key is not None else step["ids"][:prefix_len]
+                cached_kv = run_cache.get_prefix(prefix_key, prefix_ids, device)
+                if cached_kv is not None:
+                    suffix_embeds = build_suffix_embeddings(
+                        self, step, latents.to(dtype), timestep, guidance, timestep_r, prefix_len)
+                    img_slice = step["image_slice"]
+                    suffix_mask_key = (prefix_len, seq_len, img_slice.start, img_slice.stop, dtype, str(device))
+                    suffix_mask = run_cache.get_or_build_suffix_mask(
+                        suffix_mask_key,
+                        lambda: build_suffix_attention_mask(prefix_len, seq_len, img_slice, dtype, device))
+                    replay_handles = [DiffusionPrefixKV(prefix_len, k, v) for k, v in cached_kv]
+                    hidden = self.model(suffix_embeds, freqs[:, :, prefix_len:], suffix_mask,
+                                        kv_cache=replay_handles, transformer_options=transformer_options)
+                    image_hidden = hidden[0, img_slice.start - prefix_len:img_slice.stop - prefix_len]
+                else:
+                    mask = run_cache.get_or_build_mask(
+                        mask_key, lambda: build_attention_mask(step, seq_len, dtype, device))
+                    embeds = build_input_embeddings(self, step, latents.to(dtype), timestep, guidance, timestep_r,
+                                                    cond_latent=cond_latent, cond_vit=cond_vit)
+                    record_handles = [DiffusionPrefixKV(prefix_len) for _ in range(self.config.num_hidden_layers)]
+                    hidden = self.model(embeds, freqs, mask, kv_cache=record_handles,
+                                        transformer_options=transformer_options)
+                    stored_ids = None if uuids_key is not None else step["ids"][:prefix_len].detach().clone()
+                    run_cache.store_prefix(prefix_key, [(h.k, h.v) for h in record_handles], stored_ids)
+                    image_hidden = hidden[0, step["image_slice"]]
+            else:
+                mask = (run_cache.get_or_build_mask(
+                    mask_key, lambda: build_attention_mask(step, seq_len, dtype, device))
+                    if run_cache is not None else build_attention_mask(step, seq_len, dtype, device))
+                embeds = build_input_embeddings(self, step, latents.to(dtype), timestep, guidance, timestep_r,
+                                                cond_latent=cond_latent, cond_vit=cond_vit)
+                qk_scale = None
+                if sega:
+                    qk_scale = sega_qk_scale(embeds[0, step["image_slice"]], step["token_height"], step["token_width"],
+                                             self.config.attention_head_dim, rope_area_scale(step["rope_image_info"]))
+                hidden = self.model(embeds, freqs, mask, transformer_options=transformer_options,
+                                    loop=loop, qk_scale=qk_scale, hap=hap)
+                image_hidden = hidden[0, step["image_slice"]]
             if spectrum is not None:
                 if run_stack:
                     spectrum.store(key, t, image_hidden)
