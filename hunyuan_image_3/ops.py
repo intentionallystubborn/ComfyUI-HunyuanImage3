@@ -794,8 +794,9 @@ class _HostPinnedExpert:
     __slots__ = ("flat_buf", "views", "layout_sig", "dma_done_event", "dma_recorded", "meta")
 
     def __init__(self, total_bytes, offsets, meta, layout_sig):
-        self.flat_buf = torch.empty((total_bytes,), dtype=torch.uint8, device="cpu", pin_memory=True)
-        self.views = _slice_packed_views(self.flat_buf, offsets)
+        with torch.inference_mode(False), torch.no_grad():
+            self.flat_buf = torch.empty((total_bytes,), dtype=torch.uint8, device="cpu", pin_memory=True)
+            self.views = _slice_packed_views(self.flat_buf, offsets)
         self.meta = meta
         self.layout_sig = layout_sig
         self.dma_done_event = torch.cuda.Event()
@@ -805,12 +806,13 @@ class _HostPinnedExpert:
         gu_q, gu_s, gu_c, dn_q, dn_s, dn_c = self.views
         gu_p = gu_src._params
         dn_p = dn_src._params
-        gu_q.copy_(gu_src._qdata, non_blocking=False)
-        gu_s.copy_(gu_p.scale.view(torch.uint8), non_blocking=False)
-        gu_c.copy_(gu_p.s_channel, non_blocking=False)
-        dn_q.copy_(dn_src._qdata, non_blocking=False)
-        dn_s.copy_(dn_p.scale.view(torch.uint8), non_blocking=False)
-        dn_c.copy_(dn_p.s_channel, non_blocking=False)
+        with torch.inference_mode(False), torch.no_grad():
+            gu_q.copy_(gu_src._qdata, non_blocking=False)
+            gu_s.copy_(gu_p.scale.view(torch.uint8), non_blocking=False)
+            gu_c.copy_(gu_p.s_channel, non_blocking=False)
+            dn_q.copy_(dn_src._qdata, non_blocking=False)
+            dn_s.copy_(dn_p.scale.view(torch.uint8), non_blocking=False)
+            dn_c.copy_(dn_p.s_channel, non_blocking=False)
 
 
 class _ExpertSlot:
@@ -888,27 +890,29 @@ class _PinnedStage:
         self.dma_recorded = False
 
     def copy_from_w4a8(self, gu_src, dn_src, total_bytes, offsets, meta, layout_sig):
-        if self.packed_buf is None or self.packed_sig != layout_sig:
-            self.packed_buf = torch.empty((total_bytes,), dtype=torch.uint8, device="cpu", pin_memory=True)
-            self.packed_views = _slice_packed_views(self.packed_buf, offsets)
-            self.packed_sig = layout_sig
-        self.packed_meta = meta
-        self.is_packed = True
-        gu_q, gu_s, gu_c, dn_q, dn_s, dn_c = self.packed_views
-        gu_p = gu_src._params
-        dn_p = dn_src._params
-        gu_q.copy_(gu_src._qdata, non_blocking=False)
-        gu_s.copy_(gu_p.scale.view(torch.uint8), non_blocking=False)
-        gu_c.copy_(gu_p.s_channel, non_blocking=False)
-        dn_q.copy_(dn_src._qdata, non_blocking=False)
-        dn_s.copy_(dn_p.scale.view(torch.uint8), non_blocking=False)
-        dn_c.copy_(dn_p.s_channel, non_blocking=False)
+        with torch.inference_mode(False), torch.no_grad():
+            if self.packed_buf is None or self.packed_sig != layout_sig:
+                self.packed_buf = torch.empty((total_bytes,), dtype=torch.uint8, device="cpu", pin_memory=True)
+                self.packed_views = _slice_packed_views(self.packed_buf, offsets)
+                self.packed_sig = layout_sig
+            self.packed_meta = meta
+            self.is_packed = True
+            gu_q, gu_s, gu_c, dn_q, dn_s, dn_c = self.packed_views
+            gu_p = gu_src._params
+            dn_p = dn_src._params
+            gu_q.copy_(gu_src._qdata, non_blocking=False)
+            gu_s.copy_(gu_p.scale.view(torch.uint8), non_blocking=False)
+            gu_c.copy_(gu_p.s_channel, non_blocking=False)
+            dn_q.copy_(dn_src._qdata, non_blocking=False)
+            dn_s.copy_(dn_p.scale.view(torch.uint8), non_blocking=False)
+            dn_c.copy_(dn_p.s_channel, non_blocking=False)
 
     def copy_from(self, gu_src, gu_b, dn_src, dn_b):
         # Pure CPU copy into pinned contiguous staging buffers (safe in worker thread).
-        self.is_packed = False
-        self.gate_up.copy_from(gu_src, gu_b, non_blocking=False)
-        self.down.copy_from(dn_src, dn_b, non_blocking=False)
+        with torch.inference_mode(False), torch.no_grad():
+            self.is_packed = False
+            self.gate_up.copy_from(gu_src, gu_b, non_blocking=False)
+            self.down.copy_from(dn_src, dn_b, non_blocking=False)
 
 
 class ExpertDecodeCache:

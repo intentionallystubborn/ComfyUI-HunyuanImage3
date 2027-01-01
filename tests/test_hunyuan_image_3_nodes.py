@@ -1099,3 +1099,54 @@ def test_vae_conv_fast_paths_use_cast_context_for_vbar(monkeypatch):
         torch.testing.assert_close(out_last, conv3(x4)[:, :, -1:], atol=1e-5, rtol=1e-5)
     assert len(entered) == 2 and all(off for _, off in entered)
     assert len(exited) == 2
+
+
+def test_expert_decode_cache_worker_staging_under_inference_mode():
+    import concurrent.futures
+    import types
+    from comfy.ldm.hunyuan_image_3.ops import _HostPinnedExpert, _PinnedStage, _build_packed_layout
+
+    class FakeQT:
+        def __init__(self, qdata, scale, s_channel):
+            self._qdata = qdata
+            self._params = types.SimpleNamespace(
+                scale=scale, s_channel=s_channel,
+                group_size=16, convrot_groupsize=256, orig_dtype=torch.bfloat16)
+
+    with torch.inference_mode():
+        gu_src = FakeQT(
+            torch.randint(-8, 7, (64, 32), dtype=torch.int8),
+            torch.randint(0, 255, (64, 4), dtype=torch.uint8),
+            torch.randn(64, dtype=torch.float32),
+        )
+        dn_src = FakeQT(
+            torch.randint(-8, 7, (32, 32), dtype=torch.int8),
+            torch.randint(0, 255, (32, 4), dtype=torch.uint8),
+            torch.randn(32, dtype=torch.float32),
+        )
+        dense_gu = torch.randn(16, 16, dtype=torch.bfloat16)
+        dense_dn = torch.randn(16, 16, dtype=torch.bfloat16)
+        assert gu_src._qdata.is_inference()
+
+        total_bytes, offsets, meta = _build_packed_layout(gu_src, dn_src)
+        sig = (total_bytes, offsets, meta)
+        host_slot = _HostPinnedExpert(total_bytes, offsets, meta, sig)
+        pstage_w4a8 = _PinnedStage()
+        pstage_dense = _PinnedStage()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            ex.submit(host_slot.copy_from_src, gu_src, dn_src).result()
+            ex.submit(pstage_w4a8.copy_from_w4a8, gu_src, dn_src, total_bytes, offsets, meta, sig).result()
+            ex.submit(pstage_dense.copy_from, dense_gu, None, dense_dn, None).result()
+
+        dst_host = torch.empty_like(host_slot.flat_buf)
+        dst_host.copy_(host_slot.flat_buf)
+        dst_w4a8 = torch.empty_like(pstage_w4a8.packed_buf)
+        dst_w4a8.copy_(pstage_w4a8.packed_buf)
+        assert torch.equal(host_slot.views[0], gu_src._qdata)
+        assert torch.equal(pstage_w4a8.packed_views[0], gu_src._qdata)
+        assert torch.equal(pstage_w4a8.packed_views[3], dn_src._qdata)
+        assert torch.equal(pstage_dense.gate_up.qdata, dense_gu)
+        assert torch.equal(pstage_dense.down.qdata, dense_dn)
+        assert torch.equal(dst_host, host_slot.flat_buf)
+        assert torch.equal(dst_w4a8, pstage_w4a8.packed_buf)
