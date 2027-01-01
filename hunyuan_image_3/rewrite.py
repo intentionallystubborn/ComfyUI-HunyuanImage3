@@ -288,8 +288,10 @@ def _setup_decode_acceleration(model, patcher, device, dtype, max_len, initial_c
     max_experts = config.num_hidden_layers * config.num_experts
     capacity = min(max_experts, budget // pair_bytes) if pair_bytes > 0 else 0
 
+    # Opt-in only: per-expert cudaHostAlloc (~5.4 s for 861 experts on Windows WDDM) outweighs
+    # overlapped CPU staging savings on typical rewrites and locks 17+ GiB of host RAM.
     host_pin_capacity = 0
-    if (not os.environ.get("HUNYUAN_IMAGE_3_NO_HOST_PIN_CACHE")
+    if (os.environ.get("HUNYUAN_IMAGE_3_HOST_PIN_CACHE")
             and not getattr(comfy.model_management, "DISABLE_PINNED_MEMORY", False)
             and pair_bytes > 0):
         unpinned_layers = 0
