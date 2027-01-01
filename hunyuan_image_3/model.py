@@ -579,9 +579,15 @@ class TimestepEmbedder(nn.Module):
         )
 
     def forward(self, t):
-        # the sinusoids are computed in fp32 and cast to the caller's compute dtype, matching the
-        # reference's `.type(self.mlp[0].weight.dtype)`
-        t_freq = timestep_embedding(t, self.frequency_embedding_size, self.max_period).to(t.dtype)
+        # the sinusoids are computed in fp32 and cast to the layer's weight dtype, matching the
+        # reference's `.type(self.mlp[0].weight.dtype)` (keeps patch_embed/final_layer in bf16/fp16)
+        weight = getattr(self.mlp[0], "weight", None)
+        dtype = (weight.dtype
+                 if (weight is not None
+                     and not isinstance(weight, comfy.quant_ops.QuantizedTensor)
+                     and weight.dtype in (torch.float16, torch.bfloat16, torch.float32))
+                 else t.dtype)
+        t_freq = timestep_embedding(t, self.frequency_embedding_size, self.max_period).to(dtype)
         return self.mlp(t_freq)
 
 

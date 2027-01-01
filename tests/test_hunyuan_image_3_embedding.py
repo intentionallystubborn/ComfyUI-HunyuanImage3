@@ -96,3 +96,15 @@ def test_timestep_embedder_matches_the_reference_frequencies():
     assert sinusoids.shape == (1, 256)
     assert torch.allclose(sinusoids[0, :128], torch.ones(128))
     assert torch.allclose(sinusoids[0, 128:], torch.zeros(128))
+
+
+def test_timestep_embedder_casts_to_weight_dtype():
+    embedder = TimestepEmbedder(EMB, dtype=torch.bfloat16, device="cpu",
+                                operations=comfy.ops.disable_weight_init)
+    with torch.no_grad():
+        for p in embedder.parameters():
+            p.copy_(torch.randn_like(p) * 0.05)
+        embedding = embedder(torch.tensor([0.0, 500.0], dtype=torch.float32))
+    assert embedding.dtype == torch.bfloat16
+    assert embedding.shape == (2, EMB)
+    assert torch.isfinite(embedding).all()
