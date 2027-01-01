@@ -16,6 +16,7 @@ Deliberate differences from the reference:
 Attribute names follow the checkpoint keys exactly (`encoder.down.N.block.N.conv1`, `decoder.up.N.
 upsample.conv`, `mid.attn_1.q`, ...) so the state dict maps without a key table.
 """
+import contextlib
 import math
 
 import torch
@@ -27,51 +28,58 @@ def swish(x, inplace=False):
     return F.silu(x, inplace=inplace)
 
 
-def _resident_conv_params(conv, x):
-    """Return `(weight, bias)` when a Conv3d's weights are already resident on `x.device` at `x.dtype`."""
-    if (conv.dilation != (1, 1, 1) or conv.groups != 1
+def _conv_eligible(conv):
+    return (conv.dilation == (1, 1, 1)
+            and conv.groups == 1
+            and getattr(conv, "padding_mode", "zeros") == "zeros"
+            and not getattr(conv, "comfy_force_forward", False)
+            and not getattr(conv, "weight_function", None)
+            and not getattr(conv, "bias_function", None))
+
+
+@contextlib.contextmanager
+def _conv_params(conv, x):
+    """Yield `(weight, bias)` on `x.device`/`x.dtype`, faulting and pinning VBAR weights safely."""
+    if (getattr(conv, "comfy_cast_weights", False)
+            or hasattr(conv, "_v")
             or getattr(conv, "weight_function", None)
             or getattr(conv, "bias_function", None)):
-        return None
-    if hasattr(conv, "_v"):
         import comfy.ops
-        w = getattr(conv, "_v_weight", None)
-        if (w is None or getattr(conv, "_v_signature", None) is None
-                or comfy.ops.vbar_above_watermark(conv)):
-            return None
-        b = getattr(conv, "_v_bias", None)
+        comfy.ops.run_every_op()
+        with comfy.ops.CastBiasWeightContext(conv, x, offloadable=True) as (w, b):
+            yield w, b
     else:
-        w = getattr(conv, "weight", None)
-        b = getattr(conv, "bias", None)
-    if (w is not None and w.device == x.device and w.dtype == x.dtype
-            and (b is None or (b.device == x.device and b.dtype == x.dtype))):
-        return w, b
-    return None
+        yield conv.weight, conv.bias
+
+
+def _conv_params_match(w, b, x):
+    return (w is not None and w.device == x.device and w.dtype == x.dtype
+            and (b is None or (b.device == x.device and b.dtype == x.dtype)))
 
 
 def _conv3d_or_2d(conv, x):
     """Exact 2D center-slice fast path when T == 1 (t-1 and t+1 are zero-padded)."""
-    if x.shape[2] == 1:
-        params = _resident_conv_params(conv, x)
-        if params is not None:
-            w, b = params
-            if conv.kernel_size == (3, 3, 3) and conv.stride == (1, 1, 1) and conv.padding == (1, 1, 1):
-                return F.conv2d(x.squeeze(2), w[:, :, 1], b, stride=1, padding=1).unsqueeze(2)
-            if conv.kernel_size == (1, 1, 1) and conv.stride == (1, 1, 1) and conv.padding == (0, 0, 0):
-                return F.conv2d(x.squeeze(2), w[:, :, 0], b, stride=1, padding=0).unsqueeze(2)
+    if x.shape[2] == 1 and _conv_eligible(conv):
+        k, s, p = conv.kernel_size, conv.stride, conv.padding
+        if ((k == (3, 3, 3) and s == (1, 1, 1) and p == (1, 1, 1))
+                or (k == (1, 1, 1) and s == (1, 1, 1) and p == (0, 0, 0))):
+            with _conv_params(conv, x) as (w, b):
+                if _conv_params_match(w, b, x):
+                    if k == (3, 3, 3):
+                        return F.conv2d(x.squeeze(2), w[:, :, 1], b, stride=1, padding=1).unsqueeze(2)
+                    return F.conv2d(x.squeeze(2), w[:, :, 0], b, stride=1, padding=0).unsqueeze(2)
     return conv(x)
 
 
 def _conv_out_last_frame(conv, h):
     """Exact last temporal output frame of a 3x3x3 Conv3d (pad=1, stride=1) without computing earlier frames."""
-    if (h.shape[2] >= 2 and conv.kernel_size == (3, 3, 3) and conv.stride == (1, 1, 1)
-            and conv.padding == (1, 1, 1)):
-        params = _resident_conv_params(conv, h)
-        if params is not None:
-            w, b = params
-            out = F.conv2d(h[:, :, -2], w[:, :, 0], None, stride=1, padding=1)
-            out = out + F.conv2d(h[:, :, -1], w[:, :, 1], b, stride=1, padding=1)
-            return out.unsqueeze(2)
+    if (h.shape[2] >= 2 and _conv_eligible(conv) and conv.kernel_size == (3, 3, 3)
+            and conv.stride == (1, 1, 1) and conv.padding == (1, 1, 1)):
+        with _conv_params(conv, h) as (w, b):
+            if _conv_params_match(w, b, h):
+                out = F.conv2d(h[:, :, -2], w[:, :, 0], None, stride=1, padding=1)
+                out = out + F.conv2d(h[:, :, -1], w[:, :, 1], b, stride=1, padding=1)
+                return out.unsqueeze(2)
     return conv(h)[:, :, -1:]
 
 

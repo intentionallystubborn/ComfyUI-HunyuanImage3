@@ -219,37 +219,10 @@ def _is_simple_w4a8(w):
             and p.group_size >= 16 and p.group_size % 16 == 0)
 
 
-def fast_decode_linear(module, x):
-    """Bypass QuantizedTensor dispatch and vbar cast checks for resident dense decode linears."""
-    decode_cache, prefer_resident = get_active_decode_state()
-    if (decode_cache is None and not prefer_resident) or not x.is_cuda or x.dim() < 2:
-        return module(x)
-    m = x.numel() // x.shape[-1]
-    if m < 1 or m > 8:
-        return module(x)
-    if (getattr(module, "weight_function", None)
-            or getattr(module, "bias_function", None)
-            or getattr(module, "weight_lowvram_function", None) is not None
-            or getattr(module, "_full_precision_mm", False)
-            or getattr(module, "comfy_force_cast_weights", False)
-            or getattr(module, "pre_quant_scale", None) is not None):
-        return module(x)
-    if hasattr(module, "_v"):
-        w = getattr(module, "_v_weight", None)
-        if (w is None or getattr(module, "_v_signature", None) is None
-                or comfy.ops.vbar_above_watermark(module)
-                or w.device != x.device):
-            return module(x)
-        b = getattr(module, "_v_bias", None)
-    else:
-        w = module.weight
-        if w is None or w.device != x.device:
-            return module(x)
-        b = getattr(module, "bias", None)
-
+def _fast_decode_linear_with_weights(module, x, m, w, b, decode_cache):
     if isinstance(w, QuantizedTensor):
         if not _is_simple_w4a8(w):
-            return module(x)
+            return None
         p = w._params
         if decode_cache is not None:
             meta_key = (id(module), w._qdata.data_ptr())
@@ -265,18 +238,56 @@ def fast_decode_linear(module, x):
             s_rel_u8 = p.scale.view(torch.uint8)
             cb = p.codebook
             if cb is not None and cb.device != x.device:
-                return module(x)
+                return None
         x_2d = x.reshape(m, x.shape[-1])
         out = _fast_w4a8_gemv(
             x_2d, w._qdata, s_rel_u8, p.s_channel, cb, b,
             p.group_size, p.convrot_groupsize, x.dtype)
         if out is not None:
             return out.reshape(*x.shape[:-1], out.shape[-1])
+        return None
+
+    if (w is not None and w.device == x.device and w.dtype == x.dtype
+            and (b is None or (b.device == x.device and b.dtype == x.dtype))):
+        return F.linear(x, w, b)
+    return None
+
+
+def fast_decode_linear(module, x):
+    """Bypass QuantizedTensor dispatch while faulting/pinning VBAR weights safely."""
+    decode_cache, prefer_resident = get_active_decode_state()
+    if (decode_cache is None and not prefer_resident) or not x.is_cuda or x.dim() < 2:
+        return module(x)
+    m = x.numel() // x.shape[-1]
+    if m < 1 or m > 8:
+        return module(x)
+    if (getattr(module, "weight_function", None)
+            or getattr(module, "bias_function", None)
+            or getattr(module, "weight_lowvram_function", None) is not None
+            or getattr(module, "_full_precision_mm", False)
+            or getattr(module, "comfy_force_cast_weights", False)
+            or getattr(module, "pre_quant_scale", None) is not None):
         return module(x)
 
-    if w.dtype == x.dtype and (b is None or (b.device == x.device and b.dtype == x.dtype)):
-        return F.linear(x, w, b)
-    return module(x)
+    if hasattr(module, "_v") or getattr(module, "comfy_cast_weights", False):
+        comfy.ops.run_every_op()
+        if isinstance(getattr(module, "weight", None), QuantizedTensor):
+            ctx = comfy.ops.CastBiasWeightContext(
+                module, input=None, dtype=module.weight.dtype, device=x.device,
+                bias_dtype=x.dtype, offloadable=True, compute_dtype=x.dtype, want_requant=True)
+        else:
+            ctx = comfy.ops.CastBiasWeightContext(module, x, offloadable=True)
+        with ctx as (w, b):
+            out = _fast_decode_linear_with_weights(module, x, m, w, b, decode_cache)
+        if out is not None:
+            return out
+        return module(x)
+
+    w = module.weight
+    if w is None or w.device != x.device:
+        return module(x)
+    out = _fast_decode_linear_with_weights(module, x, m, w, getattr(module, "bias", None), decode_cache)
+    return out if out is not None else module(x)
 
 
 def fast_moe_bank_w4a8(gate_up_experts, down_experts, sorted_flat, weight_sorted,

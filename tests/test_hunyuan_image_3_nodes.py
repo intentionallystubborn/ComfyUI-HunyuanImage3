@@ -1058,3 +1058,44 @@ def test_vae_conv2d_and_last_frame_fast_paths_match_conv3d():
         torch.testing.assert_close(_conv3d_or_2d(conv3, x4), conv3(x4), atol=0, rtol=0)
         torch.testing.assert_close(_conv_out_last_frame(conv3, x4), conv3(x4)[:, :, -1:], atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(_conv_out_last_frame(conv3, x1), conv3(x1)[:, :, -1:], atol=0, rtol=0)
+
+
+def test_vae_conv_fast_paths_use_cast_context_for_vbar(monkeypatch):
+    import comfy.ops
+    from comfy.ldm.hunyuan_image_3.vae import _conv3d_or_2d, _conv_out_last_frame
+
+    torch.manual_seed(32)
+    conv3 = comfy.ops.disable_weight_init.Conv3d(16, 12, kernel_size=3, stride=1, padding=1)
+    with torch.no_grad():
+        for p in conv3.parameters():
+            p.copy_(torch.randn(p.shape) * 0.05)
+
+    # Simulate a VBAR-managed module with stale _v_weight/_v_signature that would abort if read directly.
+    conv3._v = ("fake_vbar", 0, 1)
+    conv3._v_weight = None
+    conv3._v_signature = 123
+
+    entered = []
+    exited = []
+    real_weight, real_bias = conv3.weight, conv3.bias
+
+    class FakeCtx:
+        def __init__(self, mod, x, offloadable=False):
+            entered.append((mod, offloadable))
+
+        def __enter__(self):
+            return real_weight, real_bias
+
+        def __exit__(self, *args):
+            exited.append(True)
+
+    monkeypatch.setattr(comfy.ops, "CastBiasWeightContext", FakeCtx)
+    x1 = torch.randn(1, 16, 1, 8, 8)
+    x4 = torch.randn(1, 16, 4, 8, 8)
+    with torch.no_grad():
+        out1 = _conv3d_or_2d(conv3, x1)
+        out_last = _conv_out_last_frame(conv3, x4)
+        torch.testing.assert_close(out1, conv3(x1), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out_last, conv3(x4)[:, :, -1:], atol=1e-5, rtol=1e-5)
+    assert len(entered) == 2 and all(off for _, off in entered)
+    assert len(exited) == 2
